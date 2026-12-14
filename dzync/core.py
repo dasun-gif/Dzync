@@ -27,7 +27,37 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy import fft as sfft
+
+
+class _FFT:
+    """Small stand-in for scipy.fft using NumPy (keeps float32 precision on NumPy 2)."""
+
+    @staticmethod
+    def next_fast_len(n: int, real: bool = True) -> int:
+        best = 1 << max(0, (n - 1).bit_length())
+        p5 = 1
+        while p5 < best:
+            p35 = p5
+            while p35 < best:
+                q = p35
+                while q < n:
+                    q *= 2
+                if q < best:
+                    best = q
+                p35 *= 3
+            p5 *= 5
+        return best
+
+    @staticmethod
+    def rfft(x, n, workers=None):
+        return np.fft.rfft(x, n)
+
+    @staticmethod
+    def irfft(x, n, workers=None):
+        return np.fft.irfft(x, n)
+
+
+sfft = _FFT()
 
 ANALYSIS_SR = 8000           # analysis sample rate (Hz) -> 0.125 ms resolution
 Z_MIN = 9.0                  # minimum peak z-score to accept a match
