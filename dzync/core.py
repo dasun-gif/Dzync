@@ -194,7 +194,7 @@ def _rate(r: str) -> float:
         return 0.0
 
 
-def probe(path: str) -> Clip:
+def probe_ffprobe(path: str) -> Clip:
     out = subprocess.run([ffprobe(), "-v", "error", "-print_format", "json",
                           "-show_streams", "-show_format", path],
                          capture_output=True, text=True)
@@ -245,6 +245,81 @@ def probe(path: str) -> Clip:
         if enc and not enc.lower().startswith(("lav", "lavf", "lavc")):
             c.model = enc
     return c
+
+
+_CH_WORDS = {"mono": 1, "stereo": 2, "2.1": 3, "quad": 4, "4.0": 4, "5.0": 5, "5.1": 6,
+             "5.1(side)": 6, "6.1": 7, "7.1": 8, "downmix": 2}
+
+
+def probe_ffmpeg(path: str) -> Clip:
+    """Read clip details from `ffmpeg -i` (so the app only needs to bundle ffmpeg)."""
+    out = subprocess.run([ffmpeg(), "-hide_banner", "-nostdin", "-i", path],
+                         capture_output=True, text=True, errors="replace")
+    text = out.stderr
+    if "Stream #" not in text:
+        last = text.strip().splitlines()[-1] if text.strip() else "unknown error"
+        raise RuntimeError(f"Can't read {os.path.basename(path)}: {last[:200]}")
+    ext = os.path.splitext(path)[1].lower()
+    c = Clip(path=os.path.abspath(path))
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if m:
+        c.duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+    meta = {}
+    for line in text.splitlines():
+        mm = re.match(r"\s{4,}([A-Za-z0-9_.\-]+)\s*:\s(.*)$", line)
+        if mm and mm.group(1).lower() not in meta:
+            meta[mm.group(1).lower()] = mm.group(2).strip()
+        if "Stream #" not in line:
+            continue
+        sm = re.search(r"Stream #\d+:\d+.*?: (Video|Audio): (.*)", line)
+        if not sm:
+            continue
+        kind, desc = sm.group(1), sm.group(2)
+        if kind == "Video" and not c.has_video and ext not in AUDIO_EXT and "attached pic" not in desc:
+            c.has_video = True
+            size = re.search(r"\b(\d{2,5})x(\d{2,5})\b", desc)
+            if size:
+                c.width, c.height = int(size.group(1)), int(size.group(2))
+            fps = re.search(r"([\d.]+)(k?) fps", desc) or re.search(r"([\d.]+)(k?) tbr", desc)
+            val = float(fps.group(1)) * (1000 if fps and fps.group(2) else 1) if fps else 0.0
+            c.fps = val if 1 < val < 241 else 25.0
+        elif kind == "Audio" and not c.has_audio:
+            c.has_audio = True
+            hz = re.search(r"(\d+) Hz", desc)
+            c.sample_rate = int(hz.group(1)) if hz else 48000
+            parts = [x.strip() for x in desc.split(",")]
+            ch = 0
+            for part in parts:
+                word = part.split(" ")[0].lower()
+                if word in _CH_WORDS:
+                    ch = _CH_WORDS[word]
+                    break
+                n = re.match(r"(\d+) channels", part)
+                if n:
+                    ch = int(n.group(1))
+                    break
+            c.channels = ch or 2
+    c.timecode = meta.get("timecode", "")
+    for key in ("com.apple.quicktime.model", "model", "com.android.model",
+                "com.apple.quicktime.make", "make"):
+        if meta.get(key):
+            c.model = meta[key]
+            break
+    if not c.model and c.has_video:
+        enc = meta.get("encoder", "")
+        if enc and not enc.lower().startswith(("lav", "lavf", "lavc")):
+            c.model = enc
+    return c
+
+
+def probe(path: str) -> Clip:
+    """Use ffprobe when it's installed (Homebrew), otherwise parse ffmpeg's output."""
+    try:
+        find_tool("ffprobe")
+    except RuntimeError:
+        return probe_ffmpeg(path)
+    return probe_ffprobe(path)
 
 
 def collect_media(paths: List[str]) -> List[str]:

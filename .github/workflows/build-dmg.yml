@@ -14,27 +14,42 @@ concurrency:
 
 jobs:
   build:
+    # GitHub's Apple Silicon runners keep failing to start for this repo, so both
+    # DMGs are built on Intel Macs. The arm64 one is cross-built with a universal2
+    # Python, a fused (arm64 + x86_64) NumPy and PyInstaller --target-arch.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-26        # Apple Silicon (M1/M2/M3/M4)
-          - runner: macos-15-intel  # Intel Macs
-    runs-on: ${{ matrix.runner }}
+        arch: [x86_64, arm64]
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
+      - name: Install universal2 Python from python.org
+        run: |
+          curl -fsSL --retry 3 -o py.pkg https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg
+          sudo installer -pkg py.pkg -target /
+          PY=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3
+          lipo -archs "$PY"
+          "$PY" -m venv venv
+          echo "$PWD/venv/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies (universal2)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install pyinstaller "PySide6>=6.5" delocate
+          mkdir -p wh fused
+          pip download numpy --only-binary=:all: --no-deps --python-version 3.12 --platform macosx_14_0_arm64 -d wh
+          VER=$(ls wh/numpy-*.whl | head -1 | cut -d- -f2)
+          pip download "numpy==$VER" --only-binary=:all: --no-deps --python-version 3.12 --platform macosx_14_0_x86_64 -d wh
+          delocate-merge wh/numpy-*arm64.whl wh/numpy-*x86_64.whl -w fused
+          pip install fused/numpy-*.whl
+          python -c "import numpy, PySide6; print('numpy', numpy.__version__, 'PySide6', PySide6.__version__)"
       - name: Build DMG
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: packaging/build_dmg.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: dmg-${{ matrix.runner }}
+          name: dmg-${{ matrix.arch }}
           path: dist/*.dmg
 
   release:
@@ -64,6 +79,6 @@ jobs:
             - Apple Silicon (M1, M2, M3, M4): `DZync-${{ steps.v.outputs.version }}-arm64.dmg`
             - Intel: `DZync-${{ steps.v.outputs.version }}-x86_64.dmg`
 
-            Open the DMG and drag **DZync** into **Applications**. ffmpeg is built in, so nothing else needs installing.
+            Open the DMG and drag **DZync** into **Applications**. ffmpeg is built in, so nothing else needs installing. Requires macOS 14 Sonoma or newer.
 
             **First launch:** DZync isn't notarized by Apple yet, so macOS blocks it the first time. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.

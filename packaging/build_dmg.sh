@@ -2,20 +2,21 @@
 # Builds dist/DZync-<version>-<arch>.dmg on a Mac. Used by GitHub Actions, also works locally.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ARCH="$(uname -m)"                      # arm64 or x86_64
+ARCH="${TARGET_ARCH:-$(uname -m)}"     # arm64 or x86_64 (can cross-build on an Intel Mac)
 FF_ARCH=$([ "$ARCH" = "arm64" ] && echo arm64 || echo amd64)
+echo "Building for $ARCH on $(uname -m)"
 VERSION="$(python3 -c 'import re;print(re.search(r"\"(.+)\"",open("dzync/__init__.py").read()).group(1))')"
 
 echo "== ffmpeg / ffprobe ($FF_ARCH)"
 rm -rf build/ffbin && mkdir -p build/ffbin
-for tool in ffmpeg ffprobe; do
+for tool in ffmpeg; do
   curl -fsSL --retry 3 -o "build/$tool.zip" \
     "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$FF_ARCH/release/$tool.zip"
   rm -rf "build/unz_$tool" && unzip -o -q "build/$tool.zip" -d "build/unz_$tool"
   find "build/unz_$tool" -name "$tool" -type f -exec mv {} build/ffbin/ \;
 done
-chmod +x build/ffbin/ffmpeg build/ffbin/ffprobe
-build/ffbin/ffmpeg -hide_banner -version | head -1
+chmod +x build/ffbin/ffmpeg
+lipo -archs build/ffbin/ffmpeg
 
 echo "== icon"
 ICONSET=build/DZync.iconset && rm -rf "$ICONSET" && mkdir -p "$ICONSET"
@@ -29,7 +30,8 @@ echo "== app"
 pyinstaller --noconfirm --clean --windowed --name DZync \
   --icon build/DZync.icns \
   --osx-bundle-identifier com.dasunprabhashwara.dzync \
-  --add-binary "build/ffbin/ffmpeg:." --add-binary "build/ffbin/ffprobe:." \
+  --target-arch "$ARCH" \
+  --add-binary "build/ffbin/ffmpeg:." \
   --add-data "assets/icon.png:assets" \
   --exclude-module tkinter --exclude-module scipy --exclude-module PIL --exclude-module matplotlib \
   --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick \
@@ -54,12 +56,17 @@ du -sh "$APP"/Contents/Frameworks/* 2>/dev/null | sort -hr | head -12
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/DZync.app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'DZync by Dasun Prabhashwara'" dist/DZync.app/Contents/Info.plist || true
 /usr/libexec/PlistBuddy -c "Add :NSRequiresAquaSystemAppearance bool false" dist/DZync.app/Contents/Info.plist || true
+/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 14.0" dist/DZync.app/Contents/Info.plist || \
+  /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 14.0" dist/DZync.app/Contents/Info.plist
 codesign --force --deep --sign - dist/DZync.app
 codesign --verify --deep dist/DZync.app && echo "ad-hoc signed"
 
-echo "== smoke test: bundled tools"
-FF=$(find dist/DZync.app -name ffprobe -type f | head -1)
-"$FF" -hide_banner -version | head -1
+echo "== check architecture"
+FF=$(find dist/DZync.app -name ffmpeg -type f | head -1)
+lipo -archs "$FF"
+lipo -archs dist/DZync.app/Contents/MacOS/DZync
+lipo -archs dist/DZync.app/Contents/MacOS/DZync | grep -qw "$ARCH"
+if [ "$ARCH" = "$(uname -m)" ]; then "$FF" -hide_banner -version | head -1; fi
 
 echo "== dmg"
 STAGE=build/dmg && rm -rf "$STAGE" && mkdir -p "$STAGE"
