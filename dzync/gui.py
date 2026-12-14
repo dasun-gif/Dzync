@@ -9,9 +9,9 @@ from typing import Callable, List
 
 import numpy as np
 
-from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation,
+from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation, QTimer, QUrl,
                             QRectF, QSettings, QSize, Qt, QThread, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup,
                                QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
 
 from . import theme
 from .player import TimelinePlayer
+from . import __version__, updater
 from .core import Cancelled, Clip, SyncEngine, collect_media, guess_cameras, probe
 from .export import (STANDARD_RATES, export_csv, export_premiere_xml, pick_sequence_rate,
                      render_replaced_audio, seconds_to_tc)
@@ -625,9 +626,22 @@ class MainWindow(QMainWindow):
         titles = QVBoxLayout()
         titles.setSpacing(0)
         titles.addWidget(label("DZync", "AppTitle"))
-        titles.addWidget(label("Audio-based multicam sync for Premiere Pro", "AppSubtitle"))
+        titles.addWidget(label(f"Audio-based multicam sync for Premiere Pro  ·  v{__version__}", "AppSubtitle"))
         head.addLayout(titles)
         head.addStretch(1)
+        self.btn_update = QPushButton("")
+        self.btn_update.setObjectName("UpdatePill")
+        self.btn_update.setCursor(Qt.PointingHandCursor)
+        self.btn_update.setVisible(False)
+        self.btn_update.clicked.connect(lambda: self._offer_update(self._latest))
+        head.addWidget(self.btn_update)
+        self.btn_check = QPushButton("Check for Updates")
+        self.btn_check.setObjectName("Link")
+        self.btn_check.setCursor(Qt.PointingHandCursor)
+        self.btn_check.setToolTip(f"You have DZync {__version__}")
+        self.btn_check.clicked.connect(lambda: self.check_updates(silent=False))
+        head.addWidget(self.btn_check)
+        head.addSpacing(10)
         self.mode = self.settings.value("appearance", "System")
         self.seg = Segmented(["System", "Light", "Dark"], self.mode)
         self.seg.changed.connect(self._set_mode)
@@ -884,6 +898,13 @@ class MainWindow(QMainWindow):
         self.btn_export.clicked.connect(self._export)
         self.btn_cancel.clicked.connect(self._cancel)
 
+        self._latest = None
+        upd_act = QAction("Check for Updates…", self)
+        upd_act.setMenuRole(QAction.ApplicationSpecificRole)
+        upd_act.triggered.connect(lambda: self.check_updates(silent=False))
+        self.menuBar().addMenu("Help").addAction(upd_act)
+        QTimer.singleShot(2500, lambda: self.check_updates(silent=True))
+
         quit_act = QAction("Quit", self)
         quit_act.setShortcut("Ctrl+Q")
         quit_act.triggered.connect(self.close)
@@ -960,8 +981,13 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
 
-    def _start(self, fn, on_done, *args):
-        self._busy(True)
+    def _start(self, fn, on_done, *args, quiet: bool = False):
+        if self.thread:
+            QMessageBox.information(self, APP_NAME, "Please wait for the current task to finish.")
+            return
+        self._quiet = quiet
+        if not quiet:
+            self._busy(True)
         self.thread = QThread()
         self.worker = Worker(fn, *args)
         self.worker.moveToThread(self.thread)
@@ -978,13 +1004,18 @@ class MainWindow(QMainWindow):
         self.thread.wait()
         self.thread = None
         self.worker = None
+        quiet = getattr(self, "_quiet", False)
+        if not ok and msg and quiet:
+            on_done(ok, res)
+            return
         if not ok and msg:
             self.log(msg)
             self.lbl_status.setText(msg if msg == "Cancelled." else "Something went wrong")
             if msg != "Cancelled.":
                 QMessageBox.warning(self, APP_NAME, msg)
         on_done(ok, res)
-        self._busy(False)
+        if not quiet:
+            self._busy(False)
 
     def _on_progress(self, i, n, text):
         if n <= 0:
@@ -1210,6 +1241,92 @@ class MainWindow(QMainWindow):
                         subprocess.run(["xdg-open", os.path.dirname(xml)])
 
         self._start(job, done, self.clips)
+
+    # ------------------------------------------------------------- updates
+    def check_updates(self, silent: bool = True):
+        if self.thread:
+            if not silent:
+                QMessageBox.information(self, APP_NAME, "Please wait for the current task to finish.")
+            return
+        self.btn_check.setEnabled(False)
+        self.btn_check.setText("Checking…")
+
+        def job(w):
+            return updater.fetch_latest()
+
+        def done(ok, info):
+            self.btn_check.setEnabled(True)
+            self.btn_check.setText("Check for Updates")
+            if not ok or not info:
+                if not silent:
+                    QMessageBox.warning(self, APP_NAME, "Couldn't check for updates. "
+                                        "Check your internet connection and try again.")
+                return
+            self._latest = info
+            if updater.is_newer(info["version"]):
+                self.btn_update.setText(f"Update to {info['version']}")
+                self.btn_update.setVisible(True)
+                self.log(f"DZync {info['version']} is available (you have {__version__}).")
+                if not silent:
+                    self._offer_update(info)
+            else:
+                self.btn_update.setVisible(False)
+                if not silent:
+                    QMessageBox.information(self, APP_NAME, f"You're up to date.\n\nDZync {__version__} "
+                                            "is the latest version.")
+
+        self._start(job, done, quiet=True)
+
+    def _offer_update(self, info):
+        if not info:
+            return
+        notes = info.get("notes", "").strip()
+        notes = notes[:600] + ("…" if len(notes) > 600 else "")
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"DZync {info['version']} is available")
+        box.setInformativeText(f"You have version {__version__}.\n\n" + (notes or ""))
+        can_install = bool(info.get("url")) and updater.can_self_install()
+        install = box.addButton("Install Update" if can_install else "Download Update", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not install:
+            return
+        if not info.get("url") or not updater.installed_app_path():
+            QDesktopServices.openUrl(QUrl(info.get("page") or updater.RELEASES_PAGE))
+            return
+        self._download_update(info, can_install)
+
+    def _download_update(self, info, can_install: bool):
+        self.player.stop()
+
+        def job(w):
+            return updater.download(info, lambda i, n, t: w.progress.emit(i, n, t), lambda: w.cancelled)
+
+        def done(ok, dmg):
+            if not ok or not dmg:
+                return
+            if not can_install:
+                updater.open_dmg(dmg)
+                QMessageBox.information(self, APP_NAME, "The update is downloaded and opened.\n\n"
+                                        "Quit DZync, then drag the new DZync into your Applications folder.")
+                return
+            r = QMessageBox.question(self, APP_NAME, f"DZync {info['version']} is ready.\n\n"
+                                     "DZync will close, install the update and open again.",
+                                     QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok)
+            if r != QMessageBox.Ok:
+                return
+            try:
+                updater.start_install(dmg)
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, str(e))
+                updater.open_dmg(dmg)
+                return
+            self.close()
+            QApplication.instance().quit()
+
+        self.lbl_status.setText("Downloading update…")
+        self._start(job, done)
 
     # ------------------------------------------------------------- playback
     def _show_view(self, name: str):

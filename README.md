@@ -9,6 +9,10 @@ Your own audio-based multicam sync tool for Mac, in the spirit of PluralEyes. Dr
 3. Open the DMG and drag **DZync** into **Applications**. ffmpeg is built in. Needs macOS 14 Sonoma or newer.
 4. On first launch, macOS blocks the app because it isn't notarized yet. Try to open it once. Then go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
+## Updating
+
+DZync checks for a new version each time it opens. When one is available, a green **Update to x.y.z** button appears at the top. You can also click **Check for Updates** (or use **Help → Check for Updates…**). Click **Install Update** and DZync downloads the right version for your Mac, replaces itself and reopens. This works when DZync is in your Applications folder; otherwise it opens the new DMG for you to drag in.
+
 ## Run from source (Mac)
 
 1. Install Homebrew from https://brew.sh if you don't have it yet.

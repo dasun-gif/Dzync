@@ -113,6 +113,9 @@ QPushButton#Transport {{ background: transparent; padding: 2px 6px; font-size: 1
 QPushButton#Transport:hover {{ color: {t['text']}; background: {t['ghost']}; }}
 QLabel#Timecode {{ font-family: "SF Mono", Menlo, monospace; font-size: 13px; font-weight: 600;
                    color: {t['text']}; padding-left: 6px; }}
+QPushButton#UpdatePill {{ background: {t['green']}; color: white; border-radius: 12px; padding: 4px 12px;
+                          font-size: 12px; font-weight: 600; }}
+QPushButton#UpdatePill:hover {{ background: {t['greenBar']}; }}
 QPushButton#Zoom {{ padding: 2px 10px; border-radius: 6px; font-size: 13px; min-width: 18px; }}
 QScrollArea#TimelineScroll, QScrollArea#TimelineScroll > QWidget > QWidget {{ background: transparent; }}
 QFrame#Segmented {{ background: {t['ghost']}; border-radius: 9px; }}
