@@ -1,0 +1,62 @@
+name: Build macOS DMG
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15        # Apple Silicon (M1/M2/M3/M4)
+          - runner: macos-15-intel  # Intel Macs
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build DMG
+        run: packaging/build_dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: dist/*.dmg
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: v
+        run: echo "version=$(python3 -c 'import re;print(re.search(r"\"(.+)\"",open("dzync/__init__.py").read()).group(1))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dmgs
+          merge-multiple: true
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: DZync ${{ steps.v.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: dmgs/*.dmg
+          body: |
+            **Download the DMG for your Mac**
+            - Apple Silicon (M1, M2, M3, M4): `DZync-${{ steps.v.outputs.version }}-arm64.dmg`
+            - Intel: `DZync-${{ steps.v.outputs.version }}-x86_64.dmg`
+
+            Open the DMG and drag **DZync** into **Applications**. ffmpeg is built in, so nothing else needs installing.
+
+            **First launch:** DZync isn't notarized by Apple yet, so macOS blocks it the first time. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
