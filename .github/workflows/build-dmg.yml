@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-dmg
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:

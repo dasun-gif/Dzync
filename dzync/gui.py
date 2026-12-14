@@ -7,14 +7,16 @@ import sys
 import traceback
 from typing import Callable, List
 
+import numpy as np
+
 from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation,
                             QRectF, QSettings, QSize, Qt, QThread, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
-                           QPainter, QPainterPath, QPen, QPixmap)
+                           QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup,
                                QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QStackedWidget, QStyledItemDelegate, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -260,82 +262,184 @@ class StatusDelegate(QStyledItemDelegate):
 
 
 class TimelineView(QWidget):
-    """Overview: one lane per camera / recorder, a rounded bar per clip."""
+    """One lane per camera / recorder; each clip drawn with its real audio waveform.
+
+    Cmd/Ctrl + scroll (or the zoom buttons) zooms in time so you can check that
+    waveform peaks line up across cameras and recorders."""
+
+    LABEL_W, TOP, ROW_H, RIGHT = 118, 30, 50, 16
 
     def __init__(self):
         super().__init__()
         self.clips: List[Clip] = []
+        self.zoom = 1.0
+        self.scroll = None          # set by the window (QScrollArea)
         self.setMinimumHeight(150)
+
+    # ---------------------------------------------------------------- geometry
+    def _placed(self):
+        return [c for c in self.clips if c.start is not None]
+
+    def _end(self) -> float:
+        p = self._placed()
+        return max((c.end for c in p), default=1.0) or 1.0
+
+    def _view_w(self) -> int:
+        return self.scroll.viewport().width() if self.scroll else self.width()
+
+    def _sx(self) -> float:
+        base = max(10, self._view_w() - self.LABEL_W - self.RIGHT)
+        return base * self.zoom / self._end()
+
+    def relayout(self):
+        rows = len({c.camera for c in self._placed()})
+        self.setMinimumHeight(max(150, self.TOP + rows * self.ROW_H + 8))
+        self.setMinimumWidth(int(self._view_w() * self.zoom))
+        self.update()
 
     def set_clips(self, clips: List[Clip]):
         self.clips = clips
-        rows = len({c.camera for c in clips if c.start is not None})
-        self.setMinimumHeight(max(150, 40 + rows * 34))
-        self.update()
+        self.relayout()
 
-    def paintEvent(self, _):
+    def set_zoom(self, z: float, anchor_x: float = None):
+        z = max(1.0, min(400.0, z))
+        if not self.scroll:
+            self.zoom = z
+            self.relayout()
+            return
+        bar = self.scroll.horizontalScrollBar()
+        if anchor_x is None:
+            anchor_x = bar.value() + self._view_w() / 2
+        t = (anchor_x - self.LABEL_W) / self._sx()
+        offset = anchor_x - bar.value()
+        self.zoom = z
+        self.relayout()
+        bar.setRange(0, max(0, self.minimumWidth() - self._view_w()))
+        bar.setValue(int(self.LABEL_W + t * self._sx() - offset))
+
+    def wheelEvent(self, e):
+        if e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+            step = 1.25 if e.angleDelta().y() > 0 else 0.8
+            self.set_zoom(self.zoom * step, e.position().x())
+            e.accept()
+        else:
+            e.ignore()
+
+    # ---------------------------------------------------------------- painting
+    def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        placed = [c for c in self.clips if c.start is not None]
+        placed = self._placed()
         f = QFont(self.font())
         f.setPixelSize(12)
         p.setFont(f)
+        vis = ev.rect()
         if not placed:
             p.setPen(theme.c("tertiary"))
-            p.drawText(self.rect(), Qt.AlignCenter, "Your synced timeline will appear here")
+            p.drawText(self.visibleRegion().boundingRect(), Qt.AlignCenter,
+                       "Your synced timeline will appear here")
             return
         cams = []
         for c in sorted(placed, key=lambda c: (not c.has_video, c.camera)):
             if c.camera not in cams:
                 cams.append(c.camera)
-        label_w, top, row_h, right = 110, 30, 34, 14
-        end = max(c.end for c in placed) or 1.0
-        w = max(10, self.width() - label_w - right)
-        sx = w / end
-        # ruler
-        steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
-        step = next((s for s in steps if end / s <= 8), 7200)
+        L, top, rh = self.LABEL_W, self.TOP, self.ROW_H
+        end = self._end()
+        sx = self._sx()
+        view = self.visibleRegion().boundingRect()
+        # ruler: pick a step that leaves ~90 px between ticks
+        steps = [0.04, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
+        step = next((st for st in steps if st * sx >= 90), 7200)
         f.setPixelSize(10)
         p.setFont(f)
-        t = 0
         grid = QColor(theme.c("separator"))
+        t = max(0.0, (view.left() - L) / sx // step * step)
         while t <= end + 1e-6:
-            x = label_w + t * sx
+            x = L + t * sx
+            if x > view.right() + 2:
+                break
             p.setPen(QPen(grid, 1))
-            p.drawLine(QPointF(x, top - 6), QPointF(x, top + len(cams) * row_h))
+            p.drawLine(QPointF(x, top - 6), QPointF(x, top + len(cams) * rh))
             p.setPen(theme.c("tertiary"))
-            p.drawText(QRectF(x + 4, 6, 80, 14), Qt.AlignLeft | Qt.AlignVCenter,
-                       seconds_to_tc(t, 1)[:-3])
+            if step >= 1:
+                txt = seconds_to_tc(t, 1)[:-3]
+            else:
+                txt = f"{seconds_to_tc(t, 1)[:-3]}.{int(round((t % 1) * 100)):02d}"
+            p.drawText(QRectF(x + 4, 6, 90, 14), Qt.AlignLeft | Qt.AlignVCenter, txt)
             t += step
         for r, cam in enumerate(cams):
-            y = top + r * row_h
+            y = top + r * rh
             p.setPen(Qt.NoPen)
             p.setBrush(theme.c("lane"))
-            p.drawRoundedRect(QRectF(label_w, y + 3, w, row_h - 6), 7, 7)
-            f.setPixelSize(12)
-            f.setWeight(QFont.Medium)
-            p.setFont(f)
-            p.setPen(theme.c("secondary"))
-            p.drawText(QRectF(0, y, label_w - 12, row_h), Qt.AlignVCenter | Qt.AlignLeft,
-                       p.fontMetrics().elidedText(cam, Qt.ElideRight, label_w - 14))
+            p.drawRoundedRect(QRectF(L, y + 3, max(0, end * sx), rh - 6), 7, 7)
             f.setPixelSize(11)
             f.setWeight(QFont.DemiBold)
             p.setFont(f)
             for c in placed:
                 if c.camera != cam:
                     continue
+                rect = QRectF(L + c.start * sx, y + 5, max(3, c.media_duration * sx), rh - 10)
+                if rect.right() < view.left() or rect.left() > view.right():
+                    continue
                 col = theme.c("greenBar" if c.has_video else "audioBar") if c.synced else theme.c("red")
-                rect = QRectF(label_w + c.start * sx, y + 5, max(3, c.media_duration * sx), row_h - 10)
-                g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-                g.setColorAt(0, col.lighter(112))
-                g.setColorAt(1, col)
                 path = QPainterPath()
                 path.addRoundedRect(rect, 6, 6)
+                g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                g.setColorAt(0, col.lighter(108))
+                g.setColorAt(1, col.darker(108))
                 p.fillPath(path, g)
-                if rect.width() > 44:
-                    p.setPen(QColor(255, 255, 255, 240))
-                    p.drawText(rect.adjusted(8, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft,
-                               p.fontMetrics().elidedText(c.name, Qt.ElideRight, int(rect.width()) - 12))
+                p.save()
+                p.setClipPath(path)
+                self._draw_wave(p, c, rect, view)
+                p.restore()
+                if rect.width() > 60:
+                    tag = QRectF(rect.left() + 6, rect.top() + 3, 0, 14)
+                    name = p.fontMetrics().elidedText(c.name, Qt.ElideRight, int(min(rect.width(), 260)) - 16)
+                    tag.setWidth(p.fontMetrics().horizontalAdvance(name) + 10)
+                    left = max(tag.left(), view.left() + L + 4)
+                    if left + tag.width() < rect.right() - 2:
+                        tag.moveLeft(left)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(0, 0, 0, 70))
+                    p.drawRoundedRect(tag, 4, 4)
+                    p.setPen(QColor(255, 255, 255, 245))
+                    p.drawText(tag, Qt.AlignCenter, name)
+        # sticky lane labels on the left edge of the visible area
+        lx = view.left()
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.c("card"))
+        p.drawRect(QRectF(lx, top - 2, L - 6, len(cams) * rh + 4))
+        f.setPixelSize(12)
+        f.setWeight(QFont.Medium)
+        p.setFont(f)
+        p.setPen(theme.c("secondary"))
+        for r, cam in enumerate(cams):
+            y = top + r * rh
+            p.drawText(QRectF(lx, y, L - 14, rh), Qt.AlignVCenter | Qt.AlignLeft,
+                       p.fontMetrics().elidedText(cam, Qt.ElideRight, L - 16))
+
+    def _draw_wave(self, p: QPainter, c: Clip, rect: QRectF, view):
+        w = c.wave
+        if w is None or len(w) < 2:
+            return
+        x0 = int(max(rect.left(), view.left()))
+        x1 = int(min(rect.right(), view.right() + 1))
+        if x1 - x0 < 2:
+            return
+        n = len(w)
+        per_px = n / rect.width()
+        cols = np.arange(x0, x1 + 1, dtype=np.float64)
+        edges = np.clip(((cols - rect.left()) * per_px).astype(np.int64), 0, n - 1)
+        amps = np.maximum.reduceat(w, edges[:-1]) if per_px > 1 else w[edges[:-1]]
+        cy = rect.center().y()
+        half = rect.height() / 2 - 3
+        top_pts = [QPointF(x0 + i, cy - a * half) for i, a in enumerate(amps)]
+        bot_pts = [QPointF(x0 + i, cy + a * half) for i, a in reversed(list(enumerate(amps)))]
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 205))
+        p.drawPolygon(QPolygonF(top_pts + bot_pts))
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
 
 
 # =========================================================================== window
@@ -444,6 +548,16 @@ class MainWindow(QMainWindow):
         tll.setSpacing(8)
         th = QHBoxLayout()
         th.addWidget(label("Timeline", "CardTitle"))
+        th.addSpacing(14)
+        self.btn_zout = QPushButton("−")
+        self.btn_fit = QPushButton("Fit")
+        self.btn_zin = QPushButton("+")
+        for b, tip in ((self.btn_zout, "Zoom out"), (self.btn_fit, "Show the whole timeline"),
+                       (self.btn_zin, "Zoom in (or ⌘ + scroll)")):
+            b.setObjectName("Zoom")
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            th.addWidget(b)
         th.addStretch(1)
         self.legend = QHBoxLayout()
         self.legend.setSpacing(14)
@@ -456,7 +570,16 @@ class MainWindow(QMainWindow):
         th.addLayout(self.legend)
         tll.addLayout(th)
         self.timeline = TimelineView()
-        tll.addWidget(self.timeline, 1)
+        self.tl_scroll = QScrollArea()
+        self.tl_scroll.setObjectName("TimelineScroll")
+        self.tl_scroll.setWidgetResizable(True)
+        self.tl_scroll.setFrameShape(QFrame.NoFrame)
+        self.tl_scroll.setWidget(self.timeline)
+        self.timeline.scroll = self.tl_scroll
+        tll.addWidget(self.tl_scroll, 1)
+        self.btn_zin.clicked.connect(lambda: self.timeline.set_zoom(self.timeline.zoom * 1.6))
+        self.btn_zout.clicked.connect(lambda: self.timeline.set_zoom(self.timeline.zoom / 1.6))
+        self.btn_fit.clicked.connect(lambda: self.timeline.set_zoom(1.0))
         left.addWidget(tlc, 2)
 
         # ---------------- right column (inspector)
@@ -896,6 +1019,10 @@ class MainWindow(QMainWindow):
                         subprocess.run(["xdg-open", os.path.dirname(xml)])
 
         self._start(job, done, self.clips)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.timeline.relayout()
 
     def closeEvent(self, e):
         if self.worker:

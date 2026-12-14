@@ -105,6 +105,8 @@ QPushButton#Link {{ background: transparent; color: {t['accent']}; padding: 4px 
 QPushButton#Link:hover {{ background: transparent; text-decoration: underline; }}
 QPushButton#Link:disabled {{ color: {t['tertiary']}; }}
 
+QPushButton#Zoom {{ padding: 2px 10px; border-radius: 6px; font-size: 13px; min-width: 18px; }}
+QScrollArea#TimelineScroll, QScrollArea#TimelineScroll > QWidget > QWidget {{ background: transparent; }}
 QFrame#Segmented {{ background: {t['ghost']}; border-radius: 9px; }}
 QPushButton#Seg {{ background: transparent; border-radius: 7px; padding: 4px 14px;
                    color: {t['secondary']}; font-size: 12px; font-weight: 500; }}

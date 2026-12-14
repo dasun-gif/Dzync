@@ -147,6 +147,7 @@ class Clip:
     corrected_duration: Optional[float] = None
     replaced_by: str = ""                # recorder used to replace camera audio
     status: str = "Ready"
+    wave: Optional[np.ndarray] = field(default=None, repr=False, compare=False)  # 50 Hz envelope, 0..1
 
     def __post_init__(self):
         if not self.name:
@@ -342,6 +343,20 @@ def load_analysis_audio(clip: Clip, cache_dir: str) -> np.ndarray:
     except OSError:
         pass
     return x
+
+
+WAVE_RATE = 50   # waveform envelope points per second (for drawing)
+
+
+def waveform_envelope(x: np.ndarray, sr: int = ANALYSIS_SR) -> np.ndarray:
+    """Peak level every 20 ms, scaled 0..1 for drawing waveforms."""
+    hop = sr // WAVE_RATE
+    n = len(x) // hop
+    if n == 0:
+        return np.zeros(1, np.float32)
+    env = np.abs(x[: n * hop]).reshape(n, hop).max(axis=1)
+    ref = float(np.percentile(env, 99.5)) or 1.0
+    return np.sqrt(np.clip(env / ref, 0, 1)).astype(np.float32)
 
 
 @dataclass
@@ -575,6 +590,7 @@ class SyncEngine:
                 c.status = "Too short to sync"
                 continue
             audio[i] = x
+            c.wave = waveform_envelope(x)
         self.log(f"Analysed audio for {len(audio)} of {len(clips)} clips.")
 
         # 2) greedy placement into islands

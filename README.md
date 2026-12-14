@@ -23,7 +23,7 @@ Optional: run `./build_mac_app.sh` in Terminal to build a real `DZync.app` that 
 
 1. **Add clips.** Drag folders or files into the window. One folder per camera works best (for example `Cam A/`, `Cam B/`, `Audio/`).
 2. **Check the Camera column.** Cameras are detected automatically from folders and metadata. Double-click a cell to rename or regroup clips. Clips that share a camera name are never compared with each other, and each camera gets its own track.
-3. Click **Sync**. Green bars are synced video, blue bars are synced audio, and red bars found no match.
+3. Click **Sync**. Every clip is drawn with its audio waveform: green is synced video, blue/purple is synced audio, and red means no match. Use **+ / − / Fit** (or ⌘ + scroll) to zoom in and check that the waveform peaks line up.
 4. Click **Export to Premiere**. In Premiere, go to **File → Import…** and choose the `.xml` file.
 
 ## What you get in the output folder
