@@ -96,12 +96,23 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
                 cam_audio_lanes.append(with_audio)
         rec_audio_lanes.extend(_lanes(a))
 
-    # audio tracks: recorders first (A1..), then camera audio. Up to 2 channels per lane.
-    audio_tracks: List[Tuple[List[Clip], int, int]] = []   # (clips, channel, n_channels)
+    # Audio tracks: recorders first (A1..), then camera audio. Written the way Premiere's
+    # own XML export does it, so Premiere doesn't drop clips on import:
+    #   stereo file -> ONE stereo clipitem on a Stereo track
+    #   mono file   -> a mono clipitem on a Mono track
+    #   3+ channels -> one mono clipitem per channel, each on its own Mono track
+    audio_tracks: List[Tuple[List[Clip], str, int]] = []   # (clips, "stereo"|"mono", source channel)
     for lane in rec_audio_lanes + cam_audio_lanes:
-        nch = max(1, min(2, max(c.channels for c in lane)))
-        for ch in range(1, nch + 1):
-            audio_tracks.append((lane, ch, nch))
+        stereo = [c for c in lane if c.channels == 2]
+        mono = [c for c in lane if c.channels <= 1]
+        multi = [c for c in lane if c.channels > 2]
+        if stereo:
+            audio_tracks.append((stereo, "stereo", 1))
+        if mono:
+            audio_tracks.append((mono, "mono", 1))
+        if multi:
+            for ch in range(1, min(8, max(c.channels for c in multi)) + 1):
+                audio_tracks.append(([c for c in multi if c.channels >= ch], "mono", ch))
 
     # ---- ids and positions for linking
     file_ids: Dict[str, str] = {}
@@ -118,11 +129,9 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
             cid = new_id()
             clip_ids[(id(c), "v", 0)] = cid
             positions[cid] = ("video", t, n)
-    for t, (lane, ch, _) in enumerate(audio_tracks, 1):
+    for t, (lane, mode, ch) in enumerate(audio_tracks, 1):
         n = 0
         for c in lane:
-            if ch > c.channels:
-                continue
             n += 1
             cid = new_id()
             clip_ids[(id(c), "a", ch)] = cid
@@ -167,12 +176,12 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
                 f"<displayformat>NDF</displayformat></timecode>"
                 f"<media>{media}</media></file>")
 
-    def clipitem(c: Clip, cid: str, kind: str, ch: int, enabled: bool) -> str:
+    def clipitem(c: Clip, cid: str, kind: str, ch: int, enabled: bool, mode: str = "mono") -> str:
         start = fr(c.start)
         length = max(1, fr(c.media_duration))
         name = escape(os.path.basename(c.media_path))
         label = "" if c.synced else "<labels><label2>Rose</label2></labels>"
-        attr = ' premiereChannelType="mono"' if kind == "a" else ""
+        attr = f' premiereChannelType="{mode}"' if kind == "a" else ""
         src = ""
         if kind == "a":
             src = f"<sourcetrack><mediatype>audio</mediatype><trackindex>{ch}</trackindex></sourcetrack>"
@@ -190,17 +199,19 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
         items = "".join(clipitem(c, clip_ids[(id(c), "v", 0)], "v", 0, True) for c in lane)
         vxml.append(f"<track>{items}<enabled>TRUE</enabled><locked>FALSE</locked></track>")
     axml = []
-    for t, (lane, ch, nch) in enumerate(audio_tracks, 1):
+    for t, (lane, mode, ch) in enumerate(audio_tracks, 1):
         items = []
         for c in lane:
-            if ch > c.channels:
-                continue
             enabled = not (replace_audio and c.has_video and c.replaced_by)
-            items.append(clipitem(c, clip_ids[(id(c), "a", ch)], "a", ch, enabled))
-        out_ch = ch if nch == 2 else 1
-        axml.append(f'<track PannerIsInverted="true" premiereTrackType="{"Stereo" if nch == 2 else "Mono"}">'
-                    f"{''.join(items)}<enabled>TRUE</enabled><locked>FALSE</locked>"
-                    f"<outputchannelindex>{out_ch}</outputchannelindex></track>")
+            items.append(clipitem(c, clip_ids[(id(c), "a", ch)], "a", ch, enabled, mode))
+        if mode == "stereo":
+            axml.append(f'<track PannerIsInverted="true" premiereTrackType="Stereo" currentExplodedTrackIndex="0" '
+                        f'totalExplodedTrackCount="1">'
+                        f"{''.join(items)}<enabled>TRUE</enabled><locked>FALSE</locked></track>")
+        else:
+            axml.append(f'<track PannerIsInverted="true" premiereTrackType="Mono">'
+                        f"{''.join(items)}<enabled>TRUE</enabled><locked>FALSE</locked>"
+                        f"<outputchannelindex>{1 if ch % 2 else 2}</outputchannelindex></track>")
 
     total = max([fr(c.end) for c in clips if c.start is not None] or [1])
     xml = (
@@ -213,6 +224,9 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
         f"{''.join(vxml)}</video>"
         f"<audio><numOutputChannels>2</numOutputChannels><format><samplecharacteristics>"
         f"<depth>16</depth><samplerate>48000</samplerate></samplecharacteristics></format>"
+        f"<outputs><group><index>1</index><numchannels>1</numchannels><downmix>0</downmix>"
+        f"<channel><index>1</index></channel></group><group><index>2</index><numchannels>1</numchannels>"
+        f"<downmix>0</downmix><channel><index>2</index></channel></group></outputs>"
         f"{''.join(axml)}</audio></media></sequence>\n</xmeml>\n"
     )
     with open(out_path, "w", encoding="utf-8") as f:
