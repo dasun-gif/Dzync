@@ -1,0 +1,54 @@
+# DZync
+
+Your own audio-based multicam sync tool for Mac, in the spirit of PluralEyes. Drop in camera clips and recorder files, and it lines them up by their sound. Then it exports a Premiere Pro timeline.
+
+## First-time setup (Mac)
+
+1. Install Homebrew from https://brew.sh if you don't have it yet.
+2. In Terminal, run: `brew install ffmpeg python`
+3. Unzip this folder somewhere permanent, for example `~/Applications/DZync`.
+4. Double-click **Start DZync.command**. The first launch takes about a minute to set itself up.
+   - If macOS says the file is from an unidentified developer, right-click it, choose **Open**, then click **Open** again. You only need to do this once.
+
+Optional: run `./build_mac_app.sh` in Terminal to build a real `DZync.app` that you can keep in Applications.
+
+## Using it
+
+1. **Add clips.** Drag folders or files into the window. One folder per camera works best (for example `Cam A/`, `Cam B/`, `Audio/`).
+2. **Check the Camera column.** Cameras are detected automatically from folders and metadata. Double-click a cell to rename or regroup clips. Clips that share a camera name are never compared with each other, and each camera gets its own track.
+3. Click **Sync**. Green bars are synced video, blue bars are synced audio, and red bars found no match.
+4. Click **Export to Premiere**. In Premiere, go to **File → Import…** and choose the `.xml` file.
+
+## What you get in the output folder
+
+| File | What it is |
+|---|---|
+| `Synced Multicam.xml` | Premiere sequence: one video track per camera, recorder audio on A1/A2, and camera audio below it |
+| `Synced Multicam - offsets.csv` | Every clip's timeline position, match score, drift and replacement source |
+| `Drift Corrected Audio/` | Speed-corrected copies of recorder files that drifted (originals aren't touched) |
+| `Clips With Recorder Audio/` | Optional: camera video (not re-encoded) with the recorder audio embedded, as .mov |
+
+## Appearance
+
+Use the **System / Light / Dark** switch at the top right. **System** follows your Mac's appearance and changes when it does. DZync remembers your choice.
+
+## Options
+
+- **Correct drift:** For long takes, it measures how fast the recorder's clock slides against the camera. Results are in parts per million (ppm). It writes a re-timed WAV only when the drift adds up to 8 ms or more. The sample-rate trick it uses is accurate to about 1.3 ppm, which is under 5 ms per hour.
+- **Replace camera audio:** Camera audio stays on the timeline but is disabled wherever a recorder covers at least half of that clip.
+- **Render new clips:** Use these as source clips for Premiere's *Create Multi-Camera Source Sequence* if you prefer that workflow.
+- **Sequence frame rate:** Auto uses the frame rate that covers the most video.
+
+## Command line
+
+```
+.venv/bin/python cli.py "Cam A" "Cam B" "Audio" -o ~/Desktop/Synced --render
+```
+
+## Tips and limits
+
+- Every camera needs some usable scratch audio. Clips with no audio track can't be synced.
+- If a clip won't sync, check that it's on a different camera than the clips it overlaps.
+- Groups of clips that match each other but not the main group are laid out after it, with a 10-second gap. Unsynced clips go at the end with a Rose label.
+- Timeline placement is accurate to the frame, because Premiere XML uses whole frames.
+- Analysis audio is cached in `~/Library/Caches/DZync`. You can delete that folder at any time.

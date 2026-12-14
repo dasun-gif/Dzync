@@ -1,0 +1,905 @@
+"""DZync – desktop window (PySide6) with Apple-style light and dark themes."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import traceback
+from typing import Callable, List
+
+from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation,
+                            QRectF, QSettings, QSize, Qt, QThread, Signal)
+from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QLinearGradient,
+                           QPainter, QPainterPath, QPen)
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup,
+                               QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QSizePolicy, QStackedWidget, QStyledItemDelegate, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
+
+from . import theme
+from .core import Cancelled, Clip, SyncEngine, collect_media, guess_cameras, probe
+from .export import (STANDARD_RATES, export_csv, export_premiere_xml, pick_sequence_rate,
+                     render_replaced_audio, seconds_to_tc)
+
+APP_NAME = "DZync"
+
+
+# =========================================================================== worker
+class Worker(QObject):
+    log = Signal(str)
+    progress = Signal(int, int, str)
+    done = Signal(bool, str, object)
+
+    def __init__(self, fn: Callable, *args):
+        super().__init__()
+        self.fn, self.args = fn, args
+        self.cancelled = False
+
+    def run(self):
+        try:
+            self.done.emit(True, "", self.fn(self, *self.args))
+        except Cancelled:
+            self.done.emit(False, "Cancelled.", None)
+        except Exception as e:
+            self.log.emit(traceback.format_exc())
+            self.done.emit(False, str(e), None)
+
+
+# =========================================================================== widgets
+def card(shadow: bool = True) -> QFrame:
+    f = QFrame()
+    f.setObjectName("Card")
+    f._wants_shadow = shadow
+    return f
+
+
+def label(text: str, name: str) -> QLabel:
+    lb = QLabel(text)
+    lb.setObjectName(name)
+    return lb
+
+
+def separator() -> QFrame:
+    s = QFrame()
+    s.setObjectName("Separator")
+    return s
+
+
+class Toggle(QAbstractButton):
+    """iOS / macOS style switch."""
+
+    def __init__(self, checked: bool = False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.PointingHandCursor)
+        self._pos = 1.0 if checked else 0.0
+        self._anim = QPropertyAnimation(self, b"knob", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.toggled.connect(self._animate)
+
+    def sizeHint(self):
+        return QSize(40, 24)
+
+    def _animate(self, on: bool):
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if on else 0.0)
+        self._anim.start()
+
+    def _get(self):
+        return self._pos
+
+    def _set(self, v):
+        self._pos = v
+        self.update()
+
+    knob = Property(float, _get, _set)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(0, 0, 40, 24).translated((self.width() - 40) / 2, (self.height() - 24) / 2)
+        off, on = theme.c("trackOff"), theme.c("green")
+        mix = QColor(int(off.red() + (on.red() - off.red()) * self._pos),
+                     int(off.green() + (on.green() - off.green()) * self._pos),
+                     int(off.blue() + (on.blue() - off.blue()) * self._pos))
+        if not self.isEnabled():
+            mix.setAlpha(110)
+        p.setPen(Qt.NoPen)
+        p.setBrush(mix)
+        p.drawRoundedRect(r, 12, 12)
+        x = r.left() + 2 + self._pos * 16
+        p.setBrush(QColor(0, 0, 0, 35))
+        p.drawEllipse(QRectF(x, r.top() + 2.6, 20, 20))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QRectF(x, r.top() + 2, 20, 20))
+
+
+class Segmented(QFrame):
+    changed = Signal(str)
+
+    def __init__(self, options: List[str], current: str):
+        super().__init__()
+        self.setObjectName("Segmented")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(2)
+        self.group = QButtonGroup(self)
+        for o in options:
+            b = QPushButton(o)
+            b.setObjectName("Seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setChecked(o == current)
+            self.group.addButton(b)
+            lay.addWidget(b)
+            b.clicked.connect(lambda _=False, o=o: self.changed.emit(o))
+
+
+class Logo(QWidget):
+    """App mark: rounded square with a gradient and three aligned waveforms."""
+
+    def sizeHint(self):
+        return QSize(40, 40)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(1, 1, 38, 38)
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        g.setColorAt(0, QColor("#0A84FF"))
+        g.setColorAt(1, QColor("#5E5CE6"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(g)
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 2.2, Qt.SolidLine, Qt.RoundCap))
+        heights = [5, 11, 17, 9, 14, 6]
+        for row, y in enumerate((13, 20, 27)):
+            for i, h in enumerate(heights):
+                hh = h * (0.45 if row != 1 else 0.6)
+                x = 10 + i * 4
+                p.drawLine(QPointF(x, y - hh / 2), QPointF(x, y + hh / 2))
+
+
+class DropZone(QWidget):
+    clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(220)
+
+    def mouseReleaseEvent(self, e):
+        self.clicked.emit()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(16, 12, -16, -16)
+        pen = QPen(theme.c("fieldBorder"), 1.5, Qt.DashLine)
+        pen.setDashPattern([4, 4])
+        p.setPen(pen)
+        p.setBrush(theme.c("card2"))
+        p.drawRoundedRect(r, 12, 12)
+        cx, cy = r.center().x(), r.center().y() - 26
+        p.setPen(Qt.NoPen)
+        acc = theme.c("accent")
+        soft = QColor(acc)
+        soft.setAlpha(28)
+        p.setBrush(soft)
+        p.drawEllipse(QPointF(cx, cy), 28, 28)
+        p.setPen(QPen(acc, 2.4, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(cx, cy - 10), QPointF(cx, cy + 10))
+        p.drawLine(QPointF(cx - 10, cy), QPointF(cx + 10, cy))
+        f = QFont(self.font())
+        f.setPixelSize(15)
+        f.setWeight(QFont.DemiBold)
+        p.setFont(f)
+        p.setPen(theme.c("text"))
+        p.drawText(QRectF(r.left(), cy + 38, r.width(), 22), Qt.AlignCenter,
+                   "Drop camera and audio files here")
+        f.setPixelSize(12)
+        f.setWeight(QFont.Normal)
+        p.setFont(f)
+        p.setPen(theme.c("secondary"))
+        p.drawText(QRectF(r.left(), cy + 62, r.width(), 20), Qt.AlignCenter,
+                   "Folders work too. Use one folder per camera for automatic grouping.")
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """Draws the Status column as a coloured pill."""
+
+    def paint(self, p, opt, idx):
+        super().paint(p, opt, idx)
+        text = idx.data() or ""
+        if not text:
+            return
+        key = idx.data(Qt.UserRole) or "secondary"
+        col = theme.c(key)
+        bg = QColor(col)
+        bg.setAlpha(34)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        f = QFont(opt.font)
+        f.setPixelSize(11)
+        f.setWeight(QFont.DemiBold)
+        p.setFont(f)
+        w = p.fontMetrics().horizontalAdvance(text) + 22
+        r = QRectF(opt.rect.left() + 8, opt.rect.center().y() - 10, w, 20)
+        p.setPen(Qt.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 10, 10)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(r.left() + 9, r.center().y()), 3, 3)
+        p.setPen(col)
+        p.drawText(r.adjusted(15, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.restore()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.text = ""
+
+
+class TimelineView(QWidget):
+    """Overview: one lane per camera / recorder, a rounded bar per clip."""
+
+    def __init__(self):
+        super().__init__()
+        self.clips: List[Clip] = []
+        self.setMinimumHeight(150)
+
+    def set_clips(self, clips: List[Clip]):
+        self.clips = clips
+        rows = len({c.camera for c in clips if c.start is not None})
+        self.setMinimumHeight(max(150, 40 + rows * 34))
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        placed = [c for c in self.clips if c.start is not None]
+        f = QFont(self.font())
+        f.setPixelSize(12)
+        p.setFont(f)
+        if not placed:
+            p.setPen(theme.c("tertiary"))
+            p.drawText(self.rect(), Qt.AlignCenter, "Your synced timeline will appear here")
+            return
+        cams = []
+        for c in sorted(placed, key=lambda c: (not c.has_video, c.camera)):
+            if c.camera not in cams:
+                cams.append(c.camera)
+        label_w, top, row_h, right = 110, 30, 34, 14
+        end = max(c.end for c in placed) or 1.0
+        w = max(10, self.width() - label_w - right)
+        sx = w / end
+        # ruler
+        steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
+        step = next((s for s in steps if end / s <= 8), 7200)
+        f.setPixelSize(10)
+        p.setFont(f)
+        t = 0
+        grid = QColor(theme.c("separator"))
+        while t <= end + 1e-6:
+            x = label_w + t * sx
+            p.setPen(QPen(grid, 1))
+            p.drawLine(QPointF(x, top - 6), QPointF(x, top + len(cams) * row_h))
+            p.setPen(theme.c("tertiary"))
+            p.drawText(QRectF(x + 4, 6, 80, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                       seconds_to_tc(t, 1)[:-3])
+            t += step
+        for r, cam in enumerate(cams):
+            y = top + r * row_h
+            p.setPen(Qt.NoPen)
+            p.setBrush(theme.c("lane"))
+            p.drawRoundedRect(QRectF(label_w, y + 3, w, row_h - 6), 7, 7)
+            f.setPixelSize(12)
+            f.setWeight(QFont.Medium)
+            p.setFont(f)
+            p.setPen(theme.c("secondary"))
+            p.drawText(QRectF(0, y, label_w - 12, row_h), Qt.AlignVCenter | Qt.AlignLeft,
+                       p.fontMetrics().elidedText(cam, Qt.ElideRight, label_w - 14))
+            f.setPixelSize(11)
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            for c in placed:
+                if c.camera != cam:
+                    continue
+                col = theme.c("greenBar" if c.has_video else "audioBar") if c.synced else theme.c("red")
+                rect = QRectF(label_w + c.start * sx, y + 5, max(3, c.media_duration * sx), row_h - 10)
+                g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                g.setColorAt(0, col.lighter(112))
+                g.setColorAt(1, col)
+                path = QPainterPath()
+                path.addRoundedRect(rect, 6, 6)
+                p.fillPath(path, g)
+                if rect.width() > 44:
+                    p.setPen(QColor(255, 255, 255, 240))
+                    p.drawText(rect.adjusted(8, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                               p.fontMetrics().elidedText(c.name, Qt.ElideRight, int(rect.width()) - 12))
+
+
+# =========================================================================== window
+COLS = ["File", "Camera", "Type", "Duration", "FPS", "Status", "Timeline start", "Score", "Drift"]
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1320, 840)
+        self.setMinimumSize(1080, 700)
+        self.setAcceptDrops(True)
+        self.settings = QSettings("DZync", "DZync")
+        self.clips: List[Clip] = []
+        self.thread = None
+        self.worker = None
+        self._on_done = None
+        self.synced = False
+        self._building = False
+        self.cards: List[QFrame] = []
+
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(24, 18, 24, 20)
+        outer.setSpacing(16)
+
+        # ---------------- header
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(Logo())
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        titles.addWidget(label("DZync", "AppTitle"))
+        titles.addWidget(label("Audio-based multicam sync for Premiere Pro", "AppSubtitle"))
+        head.addLayout(titles)
+        head.addStretch(1)
+        self.mode = self.settings.value("appearance", "System")
+        self.seg = Segmented(["System", "Light", "Dark"], self.mode)
+        self.seg.changed.connect(self._set_mode)
+        head.addWidget(label("Appearance", "Caption"))
+        head.addWidget(self.seg)
+        outer.addLayout(head)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        outer.addLayout(body, 1)
+
+        # ---------------- left column
+        left = QVBoxLayout()
+        left.setSpacing(16)
+        body.addLayout(left, 1)
+
+        media = self._card()
+        ml = QVBoxLayout(media)
+        ml.setContentsMargins(18, 16, 18, 12)
+        ml.setSpacing(10)
+        mh = QHBoxLayout()
+        tl = QVBoxLayout()
+        tl.setSpacing(1)
+        tl.addWidget(label("Media", "CardTitle"))
+        self.lbl_count = label("No clips yet", "Caption")
+        tl.addWidget(self.lbl_count)
+        mh.addLayout(tl)
+        mh.addStretch(1)
+        self.btn_files = QPushButton("＋  Add Files")
+        self.btn_folder = QPushButton("Add Folder")
+        self.btn_guess = QPushButton("Auto-detect Cameras")
+        self.btn_remove = QPushButton("Remove")
+        self.btn_clear = QPushButton("Clear")
+        for b in (self.btn_files, self.btn_folder, self.btn_guess, self.btn_remove, self.btn_clear):
+            b.setCursor(Qt.PointingHandCursor)
+            mh.addWidget(b)
+        ml.addLayout(mh)
+
+        self.stack = QStackedWidget()
+        self.drop = DropZone()
+        self.drop.clicked.connect(self._add_files)
+        self.table = QTableWidget(0, len(COLS))
+        self.table.setHorizontalHeaderLabels(COLS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.setShowGrid(False)
+        self.table.setFocusPolicy(Qt.NoFocus)
+        self.table.horizontalHeader().setHighlightSections(False)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for i in range(1, len(COLS)):
+            self.table.horizontalHeader().setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        self.table.setItemDelegateForColumn(5, StatusDelegate(self.table))
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
+        self.table.setColumnWidth(5, 172)
+        self.table.itemChanged.connect(self._item_changed)
+        self.stack.addWidget(self.drop)
+        self.stack.addWidget(self.table)
+        ml.addWidget(self.stack, 1)
+        left.addWidget(media, 3)
+
+        tlc = self._card()
+        tll = QVBoxLayout(tlc)
+        tll.setContentsMargins(18, 16, 18, 14)
+        tll.setSpacing(8)
+        th = QHBoxLayout()
+        th.addWidget(label("Timeline", "CardTitle"))
+        th.addStretch(1)
+        self.legend = QHBoxLayout()
+        self.legend.setSpacing(14)
+        self._legend_labels = []
+        for key, text in (("greenBar", "Video synced"), ("audioBar", "Audio synced"), ("red", "Not synced")):
+            lb = label("", "Legend")
+            lb._key, lb._text = key, text
+            self._legend_labels.append(lb)
+            self.legend.addWidget(lb)
+        th.addLayout(self.legend)
+        tll.addLayout(th)
+        self.timeline = TimelineView()
+        tll.addWidget(self.timeline, 1)
+        left.addWidget(tlc, 2)
+
+        # ---------------- right column (inspector)
+        right = QVBoxLayout()
+        right.setSpacing(16)
+        side = QWidget()
+        side.setFixedWidth(360)
+        side.setLayout(right)
+        right.setContentsMargins(0, 0, 0, 0)
+        body.addWidget(side)
+
+        sc = self._card()
+        sl = QVBoxLayout(sc)
+        sl.setContentsMargins(18, 16, 18, 10)
+        sl.setSpacing(0)
+        sl.addWidget(label("Sync Options", "CardTitle"))
+        sl.addSpacing(8)
+        self.tg_drift = Toggle(True)
+        self.tg_replace = Toggle(True)
+        self.tg_render = Toggle(False)
+        rows = [
+            (self.tg_drift, "Correct drift", "Re-time long recorder files that slowly slip"),
+            (self.tg_replace, "Replace camera audio", "Use recorder audio, mute camera audio"),
+            (self.tg_render, "Render new clips", "Write .mov files with recorder audio embedded"),
+        ]
+        for n, (tg, t, cap) in enumerate(rows):
+            if n:
+                sl.addWidget(separator())
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 10, 0, 10)
+            txt = QVBoxLayout()
+            txt.setSpacing(2)
+            txt.addWidget(label(t, "RowTitle"))
+            cl = label(cap, "Caption")
+            cl.setWordWrap(True)
+            txt.addWidget(cl)
+            row.addLayout(txt, 1)
+            row.addWidget(tg, 0, Qt.AlignVCenter)
+            sl.addLayout(row)
+        self.tg_replace.toggled.connect(self.tg_render.setEnabled)
+        right.addWidget(sc)
+
+        qc = self._card()
+        ql = QVBoxLayout(qc)
+        ql.setContentsMargins(18, 16, 18, 16)
+        ql.setSpacing(6)
+        ql.addWidget(label("Sequence", "CardTitle"))
+        ql.addSpacing(4)
+        ql.addWidget(label("Frame rate", "Caption"))
+        self.cmb_fps = QComboBox()
+        self.cmb_fps.addItems(["Auto"] + [f"{r[0]} fps" for r in STANDARD_RATES])
+        self.cmb_fps.setCursor(Qt.PointingHandCursor)
+        ql.addWidget(self.cmb_fps)
+        ql.addSpacing(4)
+        ql.addWidget(label("Name", "Caption"))
+        self.txt_name = QLineEdit("Synced Multicam")
+        ql.addWidget(self.txt_name)
+        ql.addSpacing(4)
+        oh = QHBoxLayout()
+        oh.addWidget(label("Output folder", "Caption"))
+        oh.addStretch(1)
+        btn_out = QPushButton("Choose…")
+        btn_out.setObjectName("Link")
+        btn_out.setCursor(Qt.PointingHandCursor)
+        btn_out.clicked.connect(self._choose_out)
+        oh.addWidget(btn_out)
+        ql.addLayout(oh)
+        self.txt_out = QLineEdit(self.settings.value("output", os.path.expanduser("~/Desktop/DZync")))
+        ql.addWidget(self.txt_out)
+        right.addWidget(qc)
+
+        ac = self._card()
+        al = QVBoxLayout(ac)
+        al.setContentsMargins(18, 16, 18, 16)
+        al.setSpacing(8)
+        al.addWidget(label("Activity", "CardTitle"))
+        self.logbox = QPlainTextEdit()
+        self.logbox.setObjectName("Log")
+        self.logbox.setReadOnly(True)
+        self.logbox.setPlaceholderText("Sync results and messages show up here.")
+        al.addWidget(self.logbox, 1)
+        right.addWidget(ac, 1)
+
+        # actions
+        act = QVBoxLayout()
+        act.setSpacing(8)
+        srow = QHBoxLayout()
+        self.lbl_status = label("Ready", "StatusText")
+        srow.addWidget(self.lbl_status, 1)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setObjectName("Link")
+        self.btn_cancel.setVisible(False)
+        srow.addWidget(self.btn_cancel)
+        act.addLayout(srow)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        act.addWidget(self.progress)
+        brow = QHBoxLayout()
+        brow.setSpacing(10)
+        self.btn_sync = QPushButton("Sync")
+        self.btn_sync.setObjectName("Secondary")
+        self.btn_export = QPushButton("Export to Premiere")
+        self.btn_export.setObjectName("Primary")
+        self.btn_export.setEnabled(False)
+        for b in (self.btn_sync, self.btn_export):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        brow.addWidget(self.btn_sync, 2)
+        brow.addWidget(self.btn_export, 3)
+        act.addLayout(brow)
+        right.addLayout(act)
+
+        self.btn_files.clicked.connect(self._add_files)
+        self.btn_folder.clicked.connect(self._add_folder)
+        self.btn_remove.clicked.connect(self._remove)
+        self.btn_clear.clicked.connect(self._clear)
+        self.btn_guess.clicked.connect(self._guess)
+        self.btn_sync.clicked.connect(self._sync)
+        self.btn_export.clicked.connect(self._export)
+        self.btn_cancel.clicked.connect(self._cancel)
+
+        quit_act = QAction("Quit", self)
+        quit_act.setShortcut("Ctrl+Q")
+        quit_act.triggered.connect(self.close)
+        self.addAction(quit_act)
+
+        hints = QGuiApplication.styleHints()
+        if hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(lambda *_: self.mode == "System" and self.apply_theme())
+        self.apply_theme()
+        self._refresh()
+
+    # ------------------------------------------------------------- theme
+    def _card(self) -> QFrame:
+        f = card()
+        self.cards.append(f)
+        return f
+
+    @staticmethod
+    def system_is_dark() -> bool:
+        hints = QGuiApplication.styleHints()
+        try:
+            return hints.colorScheme() == Qt.ColorScheme.Dark
+        except AttributeError:
+            return False
+
+    def _set_mode(self, mode: str):
+        self.mode = mode
+        for b in self.seg.group.buttons():
+            b.setChecked(b.text() == mode)
+        self.settings.setValue("appearance", mode)
+        self.apply_theme()
+
+    def apply_theme(self):
+        dark = self.mode == "Dark" or (self.mode == "System" and self.system_is_dark())
+        t = theme.DARK if dark else theme.LIGHT
+        theme.set_current(t)
+        app = QApplication.instance()
+        hints = QGuiApplication.styleHints()
+        if self.mode != "System" and hasattr(hints, "setColorScheme"):
+            hints.setColorScheme(Qt.ColorScheme.Dark if dark else Qt.ColorScheme.Light)
+        elif self.mode == "System" and hasattr(hints, "unsetColorScheme"):
+            hints.unsetColorScheme()
+        app.setPalette(theme.build_palette(t))
+        app.setStyleSheet(theme.stylesheet(t))
+        for f in self.cards:
+            if t["shadow"]:
+                eff = QGraphicsDropShadowEffect(f)
+                eff.setBlurRadius(28)
+                eff.setOffset(0, 4)
+                eff.setColor(QColor(0, 0, 0, t["shadow"]))
+                f.setGraphicsEffect(eff)
+            else:
+                f.setGraphicsEffect(None)
+        for lb in self._legend_labels:
+            lb.setText(f'<span style="color:{t[lb._key]}; font-size:14px;">●</span>&nbsp;{lb._text}')
+        self._refresh() if self.clips else None
+        for w in self.findChildren(QWidget):
+            w.update()
+
+    # ------------------------------------------------------------- helpers
+    def log(self, s: str):
+        self.logbox.appendPlainText(s)
+
+    def _busy(self, busy: bool):
+        for w in (self.btn_files, self.btn_folder, self.btn_remove, self.btn_clear,
+                  self.btn_guess, self.btn_sync, self.table, self.drop):
+            w.setEnabled(not busy)
+        self.btn_export.setEnabled(not busy and self.synced)
+        self.btn_cancel.setVisible(busy)
+        if not busy:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+
+    def _start(self, fn, on_done, *args):
+        self._busy(True)
+        self.thread = QThread()
+        self.worker = Worker(fn, *args)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.log.connect(self.log)
+        self.worker.progress.connect(self._on_progress)
+        self._on_done = on_done
+        self.worker.done.connect(self._finish)
+        self.thread.start()
+
+    def _finish(self, ok, msg, res):
+        on_done = self._on_done
+        self.thread.quit()
+        self.thread.wait()
+        self.thread = None
+        self.worker = None
+        if not ok and msg:
+            self.log(msg)
+            self.lbl_status.setText(msg if msg == "Cancelled." else "Something went wrong")
+            if msg != "Cancelled.":
+                QMessageBox.warning(self, APP_NAME, msg)
+        on_done(ok, res)
+        self._busy(False)
+
+    def _on_progress(self, i, n, text):
+        if n <= 0:
+            self.progress.setRange(0, 0)
+        else:
+            self.progress.setRange(0, n)
+            self.progress.setValue(i)
+        self.lbl_status.setText(self.lbl_status.fontMetrics().elidedText(text, Qt.ElideMiddle, 290))
+
+    def _cancel(self):
+        if self.worker:
+            self.worker.cancelled = True
+            self.lbl_status.setText("Cancelling…")
+
+    def _fps_choice(self) -> str:
+        return self.cmb_fps.currentText().replace(" fps", "")
+
+    # ------------------------------------------------------------- files
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.add_paths([u.toLocalFile() for u in e.mimeData().urls()])
+
+    def _add_files(self):
+        if self.thread:
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "Add camera and audio files")
+        if files:
+            self.add_paths(files)
+
+    def _add_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Add a folder (all media inside is added)")
+        if d:
+            self.add_paths([d])
+
+    def _choose_out(self):
+        d = QFileDialog.getExistingDirectory(self, "Output folder", self.txt_out.text())
+        if d:
+            self.txt_out.setText(d)
+
+    def add_paths(self, paths):
+        if self.thread:
+            return
+        known = {c.path for c in self.clips}
+        files = [f for f in collect_media(paths) if f not in known]
+        if not files:
+            self.log("No new media files found.")
+            return
+
+        def job(w, files):
+            out = []
+            for i, f in enumerate(files):
+                if w.cancelled:
+                    raise Cancelled()
+                w.progress.emit(i, len(files), f"Reading {os.path.basename(f)}")
+                try:
+                    out.append(probe(f))
+                except Exception as e:
+                    w.log.emit(str(e))
+            return out
+
+        def done(ok, new):
+            if new:
+                self.clips.extend(new)
+                guess_cameras(self.clips)
+                self.synced = False
+                self.log(f"Added {len(new)} files.")
+                self.lbl_status.setText(f"Added {len(new)} files. Check cameras, then click Sync.")
+            self._refresh()
+
+        self._start(job, done, files)
+
+    def _remove(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            del self.clips[r]
+        self.synced = False
+        self._refresh()
+
+    def _clear(self):
+        self.clips = []
+        self.synced = False
+        self.lbl_status.setText("Ready")
+        self._refresh()
+
+    def _guess(self):
+        guess_cameras(self.clips)
+        self._refresh()
+
+    def _item_changed(self, item: QTableWidgetItem):
+        if self._building or item.column() != 1:
+            return
+        r = item.row()
+        if 0 <= r < len(self.clips):
+            self.clips[r].camera = item.text().strip() or self.clips[r].camera
+            self.synced = False
+            self.btn_export.setEnabled(False)
+            self.timeline.set_clips(self.clips)
+
+    def _refresh(self):
+        self._building = True
+        self.stack.setCurrentIndex(1 if self.clips else 0)
+        self.table.setRowCount(len(self.clips))
+        fps = pick_sequence_rate(self.clips, self._fps_choice())[1] if self.clips else 25
+        for r, c in enumerate(self.clips):
+            if c.synced:
+                status_key = "green"
+            elif c.start is not None:
+                status_key = "red"
+            else:
+                status_key = "secondary"
+            drift = ""
+            if c.drift_ppm is not None:
+                drift = f"{c.drift_ppm:+.1f} ppm" if abs(c.drift_ppm) >= 0.05 else "0 ppm"
+                if c.corrected_path:
+                    drift += "  ✓ fixed"
+            vals = [c.name, c.camera, c.kind, seconds_to_tc(c.duration, fps),
+                    f"{c.fps:.3f}".rstrip("0").rstrip(".") if c.has_video else "—",
+                    c.status,
+                    seconds_to_tc(c.start, fps) if c.start is not None and c.synced else "—",
+                    f"{c.confidence:.0f}" if c.confidence else "—", drift or "—"]
+            for col, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if col != 1:
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                else:
+                    it.setToolTip("Double-click to rename or regroup")
+                if col == 0:
+                    it.setToolTip(c.path)
+                    f = it.font()
+                    f.setWeight(QFont.Medium)
+                    it.setFont(f)
+                if col in (2, 3, 4, 6, 7, 8):
+                    it.setForeground(theme.c("secondary"))
+                if col == 5:
+                    it.setData(Qt.UserRole, status_key)
+                self.table.setItem(r, col, it)
+        self._building = False
+        n = len(self.clips)
+        cams = len({c.camera for c in self.clips})
+        if n:
+            synced = sum(c.synced for c in self.clips)
+            extra = f" · {synced} synced" if any(c.start is not None for c in self.clips) else ""
+            self.lbl_count.setText(f"{n} clip{'s' * (n != 1)} · {cams} camera{'s' * (cams != 1)}{extra}")
+        else:
+            self.lbl_count.setText("No clips yet")
+        self.timeline.set_clips(self.clips)
+        self.btn_export.setEnabled(self.synced and not self.thread)
+
+    # ------------------------------------------------------------- sync / export
+    def _sync(self):
+        if len(self.clips) < 2:
+            QMessageBox.information(self, APP_NAME, "Add at least two clips to sync.")
+            return
+        if len({c.camera for c in self.clips}) < 2:
+            QMessageBox.information(self, APP_NAME, "All clips are on the same camera. Give each "
+                                    "camera or recorder its own name in the Camera column.")
+            return
+        out = self.txt_out.text().strip()
+        self.settings.setValue("output", out)
+        drift, replace = self.tg_drift.isChecked(), self.tg_replace.isChecked()
+        self.log("— Syncing —")
+
+        def job(w, clips, out, drift, replace):
+            eng = SyncEngine(clips, log=w.log.emit,
+                             progress=lambda i, n, s: w.progress.emit(i, n, s),
+                             cancel=lambda: w.cancelled)
+            eng.run(drift_correct=drift, replace_audio=replace,
+                    work_dir=os.path.join(out, "Drift Corrected Audio"))
+
+        def done(ok, _):
+            self.synced = ok and any(c.synced for c in self.clips)
+            if ok:
+                s = sum(c.synced for c in self.clips)
+                self.lbl_status.setText(f"Synced {s} of {len(self.clips)} clips. Ready to export.")
+            self._refresh()
+
+        self._start(job, done, self.clips, out, drift, replace)
+
+    def _export(self):
+        out = self.txt_out.text().strip()
+        self.settings.setValue("output", out)
+        name = self.txt_name.text().strip() or "Synced Multicam"
+        safe = "".join(ch for ch in name if ch.isalnum() or ch in " ._-").strip() or "Synced Multicam"
+        rate = self._fps_choice()
+        replace = self.tg_replace.isChecked()
+        render = self.tg_render.isChecked() and replace
+
+        def job(w, clips):
+            os.makedirs(out, exist_ok=True)
+            xml = export_premiere_xml(clips, os.path.join(out, f"{safe}.xml"), name, rate, replace)
+            rep = export_csv(clips, os.path.join(out, f"{safe} - offsets.csv"), rate)
+            w.log.emit(f"Saved {xml}")
+            w.log.emit(f"Saved {rep}")
+            if render:
+                render_replaced_audio(clips, os.path.join(out, "Clips With Recorder Audio"),
+                                      progress=lambda i, n, s: w.progress.emit(i, n, s),
+                                      cancel=lambda: w.cancelled, log=w.log.emit)
+            return xml
+
+        def done(ok, xml):
+            if ok and xml:
+                self.lbl_status.setText("Exported. Import the .xml in Premiere Pro.")
+                box = QMessageBox(self)
+                box.setWindowTitle(APP_NAME)
+                box.setText("Export finished")
+                box.setInformativeText("In Premiere Pro, choose File → Import… and pick the .xml file.")
+                show = box.addButton("Show in Finder", QMessageBox.AcceptRole)
+                box.addButton(QMessageBox.Ok)
+                box.exec()
+                if box.clickedButton() == show:
+                    if sys.platform == "darwin":
+                        subprocess.run(["open", "-R", xml])
+                    else:
+                        subprocess.run(["xdg-open", os.path.dirname(xml)])
+
+        self._start(job, done, self.clips)
+
+    def closeEvent(self, e):
+        if self.worker:
+            self.worker.cancelled = True
+        if self.thread:
+            self.thread.quit()
+            self.thread.wait(3000)
+        e.accept()
+
+
+def main():
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setStyle("Fusion")
+    w = MainWindow()
+    w.show()
+    for p in sys.argv[1:]:
+        if os.path.exists(p):
+            w.add_paths([p])
+            break
+    sys.exit(app.exec())
