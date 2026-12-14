@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15        # Apple Silicon (M1/M2/M3/M4)
+          - runner: macos-14        # Apple Silicon (M1/M2/M3/M4)
           - runner: macos-15-intel  # Intel Macs
     runs-on: ${{ matrix.runner }}
     steps:
@@ -35,6 +35,7 @@ jobs:
 
   release:
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +46,8 @@ jobs:
         with:
           path: dmgs
           merge-multiple: true
+      - name: Check DMGs
+        run: ls dmgs/*.dmg
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
