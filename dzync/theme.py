@@ -105,6 +105,14 @@ QPushButton#Link {{ background: transparent; color: {t['accent']}; padding: 4px 
 QPushButton#Link:hover {{ background: transparent; text-decoration: underline; }}
 QPushButton#Link:disabled {{ color: {t['tertiary']}; }}
 
+QPushButton#Play {{ background: {t['accent']}; color: white; border-radius: 15px; min-width: 30px;
+                    max-width: 30px; min-height: 30px; max-height: 30px; padding: 0; font-size: 12px; }}
+QPushButton#Play:hover {{ background: {t['accentHover']}; }}
+QPushButton#Play:disabled {{ background: {t['ghost']}; color: {t['tertiary']}; }}
+QPushButton#Transport {{ background: transparent; padding: 2px 6px; font-size: 13px; color: {t['secondary']}; }}
+QPushButton#Transport:hover {{ color: {t['text']}; background: {t['ghost']}; }}
+QLabel#Timecode {{ font-family: "SF Mono", Menlo, monospace; font-size: 13px; font-weight: 600;
+                   color: {t['text']}; padding-left: 6px; }}
 QPushButton#Zoom {{ padding: 2px 10px; border-radius: 6px; font-size: 13px; min-width: 18px; }}
 QScrollArea#TimelineScroll, QScrollArea#TimelineScroll > QWidget > QWidget {{ background: transparent; }}
 QFrame#Segmented {{ background: {t['ghost']}; border-radius: 9px; }}

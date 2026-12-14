@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import theme
+from .player import TimelinePlayer
 from .core import Cancelled, Clip, SyncEngine, collect_media, guess_cameras, probe
 from .export import (STANDARD_RATES, export_csv, export_premiere_xml, pick_sequence_rate,
                      render_replaced_audio, seconds_to_tc)
@@ -268,13 +269,60 @@ class TimelineView(QWidget):
     waveform peaks line up across cameras and recorders."""
 
     LABEL_W, TOP, ROW_H, RIGHT = 118, 30, 50, 16
+    seek = Signal(float)
+    muteToggled = Signal(str)
 
     def __init__(self):
         super().__init__()
         self.clips: List[Clip] = []
         self.zoom = 1.0
         self.scroll = None          # set by the window (QScrollArea)
+        self.playhead = None        # seconds, or None before syncing
+        self.muted = set()
+        self._scrubbing = False
         self.setMinimumHeight(150)
+        self.setCursor(Qt.IBeamCursor)
+
+    def _cams(self):
+        cams = []
+        for c in sorted(self._placed(), key=lambda c: (not c.has_video, c.camera)):
+            if c.camera not in cams:
+                cams.append(c.camera)
+        return cams
+
+    def mousePressEvent(self, e):
+        if not self._placed():
+            return
+        x, y = e.position().x(), e.position().y()
+        view = self.visibleRegion().boundingRect()
+        if x < view.left() + self.LABEL_W:
+            row = int((y - self.TOP) // self.ROW_H)
+            cams = self._cams()
+            if 0 <= row < len(cams) and y >= self.TOP:
+                self.muteToggled.emit(cams[row])
+            return
+        self._scrubbing = True
+        self.seek.emit(max(0.0, (x - self.LABEL_W) / self._sx()))
+
+    def mouseMoveEvent(self, e):
+        if self._scrubbing:
+            self.seek.emit(max(0.0, (e.position().x() - self.LABEL_W) / self._sx()))
+
+    def mouseReleaseEvent(self, e):
+        self._scrubbing = False
+
+    def set_playhead(self, t):
+        self.playhead = t
+        self.update()
+
+    def ensure_visible(self, t: float):
+        if not self.scroll or self.zoom <= 1.0:
+            return
+        bar = self.scroll.horizontalScrollBar()
+        x = self.LABEL_W + t * self._sx()
+        vw = self._view_w()
+        if x > bar.value() + vw - 40 or x < bar.value() + self.LABEL_W:
+            bar.setValue(int(x - self.LABEL_W - 40))
 
     # ---------------------------------------------------------------- geometry
     def _placed(self):
@@ -339,10 +387,7 @@ class TimelineView(QWidget):
             p.drawText(self.visibleRegion().boundingRect(), Qt.AlignCenter,
                        "Your synced timeline will appear here")
             return
-        cams = []
-        for c in sorted(placed, key=lambda c: (not c.has_video, c.camera)):
-            if c.camera not in cams:
-                cams.append(c.camera)
+        cams = self._cams()
         L, top, rh = self.LABEL_W, self.TOP, self.ROW_H
         end = self._end()
         sx = self._sx()
@@ -404,6 +449,16 @@ class TimelineView(QWidget):
                     p.drawRoundedRect(tag, 4, 4)
                     p.setPen(QColor(255, 255, 255, 245))
                     p.drawText(tag, Qt.AlignCenter, name)
+        # playhead
+        if self.playhead is not None:
+            px = L + self.playhead * sx
+            acc = theme.c("accent")
+            p.setPen(QPen(acc, 2))
+            p.drawLine(QPointF(px, top - 8), QPointF(px, top + len(cams) * rh))
+            p.setPen(Qt.NoPen)
+            p.setBrush(acc)
+            p.drawPolygon(QPolygonF([QPointF(px - 6, top - 14), QPointF(px + 6, top - 14),
+                                     QPointF(px, top - 6)]))
         # sticky lane labels on the left edge of the visible area
         lx = view.left()
         p.setPen(Qt.NoPen)
@@ -415,8 +470,30 @@ class TimelineView(QWidget):
         p.setPen(theme.c("secondary"))
         for r, cam in enumerate(cams):
             y = top + r * rh
-            p.drawText(QRectF(lx, y, L - 14, rh), Qt.AlignVCenter | Qt.AlignLeft,
-                       p.fontMetrics().elidedText(cam, Qt.ElideRight, L - 16))
+            muted = cam in self.muted
+            col = theme.c("tertiary") if muted else theme.c("secondary")
+            self._speaker(p, QPointF(lx + 8, y + rh / 2), col, muted)
+            p.setPen(col)
+            p.drawText(QRectF(lx + 24, y, L - 30, rh), Qt.AlignVCenter | Qt.AlignLeft,
+                       p.fontMetrics().elidedText(cam, Qt.ElideRight, L - 32))
+
+    @staticmethod
+    def _speaker(p: QPainter, c: QPointF, col: QColor, muted: bool):
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        x, y = c.x(), c.y()
+        p.drawPolygon(QPolygonF([QPointF(x - 5, y - 2.5), QPointF(x - 2, y - 2.5), QPointF(x + 2, y - 6),
+                                 QPointF(x + 2, y + 6), QPointF(x - 2, y + 2.5), QPointF(x - 5, y + 2.5)]))
+        p.setPen(QPen(col, 1.4, Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        if muted:
+            p.drawLine(QPointF(x + 5, y - 3), QPointF(x + 10, y + 3))
+            p.drawLine(QPointF(x + 10, y - 3), QPointF(x + 5, y + 3))
+        else:
+            p.drawArc(QRectF(x - 1, y - 4, 8, 8), -60 * 16, 120 * 16)
+            p.drawArc(QRectF(x - 2, y - 7, 14, 14), -60 * 16, 120 * 16)
+        p.restore()
 
     def _draw_wave(self, p: QPainter, c: Clip, rect: QRectF, view):
         w = c.wave
@@ -440,6 +517,78 @@ class TimelineView(QWidget):
         p.drawPolygon(QPolygonF(top_pts + bot_pts))
         p.setPen(QPen(QColor(255, 255, 255, 90), 1))
         p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
+
+
+class PreviewView(QWidget):
+    """Multicam monitor: one tile per camera showing the frame under the playhead."""
+
+    def __init__(self):
+        super().__init__()
+        self.cams: List[str] = []
+        self.frames = {}
+        self.setMinimumHeight(220)
+
+    def set_cameras(self, cams: List[str]):
+        self.cams = cams
+        self.frames = {c: (None, "") for c in cams}
+        self.update()
+
+    def set_frames(self, frames: dict):
+        for cam, v in frames.items():
+            if cam not in self.frames or v[0] is not None or not v[1]:
+                self.frames[cam] = v
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(2, 4, -2, -4)
+        f = QFont(self.font())
+        if not self.cams:
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.setPen(theme.c("tertiary"))
+            p.drawText(r, Qt.AlignCenter, "Sync your clips, then press Play to preview every camera here")
+            return
+        n = len(self.cams)
+        cols = 1 if n == 1 else 2 if n <= 4 else 3
+        rows = (n + cols - 1) // cols
+        gap = 10
+        tw = (r.width() - gap * (cols - 1)) / cols
+        th = (r.height() - gap * (rows - 1)) / rows
+        tw, th = min(tw, th * 16 / 9), min(th, tw * 9 / 16)
+        total_w = tw * cols + gap * (cols - 1)
+        x0 = r.left() + (r.width() - total_w) / 2
+        for i, cam in enumerate(self.cams):
+            tile = QRectF(x0 + (i % cols) * (tw + gap), r.top() + (i // cols) * (th + gap), tw, th)
+            path = QPainterPath()
+            path.addRoundedRect(tile, 10, 10)
+            p.fillPath(path, QColor("#000000"))
+            img, name = self.frames.get(cam, (None, ""))
+            p.save()
+            p.setClipPath(path)
+            if img is not None and not img.isNull():
+                s = min(tile.width() / img.width(), tile.height() / img.height())
+                w, h = img.width() * s, img.height() * s
+                p.drawImage(QRectF(tile.center().x() - w / 2, tile.center().y() - h / 2, w, h), img)
+            else:
+                f.setPixelSize(12)
+                p.setFont(f)
+                p.setPen(QColor(255, 255, 255, 110))
+                p.drawText(tile, Qt.AlignCenter, "No clip at this point" if not name else "Loading…")
+            p.restore()
+            f.setPixelSize(11)
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            text = cam + (f"  ·  {name}" if name else "")
+            text = p.fontMetrics().elidedText(text, Qt.ElideRight, int(tile.width()) - 30)
+            pill = QRectF(tile.left() + 8, tile.bottom() - 28, p.fontMetrics().horizontalAdvance(text) + 16, 20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 150))
+            p.drawRoundedRect(pill, 6, 6)
+            p.setPen(QColor(255, 255, 255, 235))
+            p.drawText(pill, Qt.AlignCenter, text)
 
 
 # =========================================================================== window
@@ -506,10 +655,15 @@ class MainWindow(QMainWindow):
         self.lbl_count = label("No clips yet", "Caption")
         tl.addWidget(self.lbl_count)
         mh.addLayout(tl)
+        mh.addSpacing(14)
+        self.view_seg = Segmented(["Clips", "Preview"], "Clips")
+        self.view_seg.changed.connect(self._show_view)
+        mh.addWidget(self.view_seg, 0, Qt.AlignVCenter)
         mh.addStretch(1)
         self.btn_files = QPushButton("＋  Add Files")
         self.btn_folder = QPushButton("Add Folder")
-        self.btn_guess = QPushButton("Auto-detect Cameras")
+        self.btn_guess = QPushButton("Auto-detect")
+        self.btn_guess.setToolTip("Group clips into cameras automatically")
         self.btn_remove = QPushButton("Remove")
         self.btn_clear = QPushButton("Clear")
         for b in (self.btn_files, self.btn_folder, self.btn_guess, self.btn_remove, self.btn_clear):
@@ -537,8 +691,10 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
         self.table.setColumnWidth(5, 172)
         self.table.itemChanged.connect(self._item_changed)
+        self.preview = PreviewView()
         self.stack.addWidget(self.drop)
         self.stack.addWidget(self.table)
+        self.stack.addWidget(self.preview)
         ml.addWidget(self.stack, 1)
         left.addWidget(media, 3)
 
@@ -548,6 +704,20 @@ class MainWindow(QMainWindow):
         tll.setSpacing(8)
         th = QHBoxLayout()
         th.addWidget(label("Timeline", "CardTitle"))
+        th.addSpacing(14)
+        self.btn_home = QPushButton("⏮")
+        self.btn_play = QPushButton("")
+        self.btn_play.setIcon(self._transport_icon("play"))
+        self.btn_play.setIconSize(QSize(16, 16))
+        self.btn_home.setObjectName("Transport")
+        self.btn_play.setObjectName("Play")
+        self.btn_home.setToolTip("Go to start")
+        self.btn_play.setToolTip("Play / pause (space)")
+        for b in (self.btn_home, self.btn_play):
+            b.setCursor(Qt.PointingHandCursor)
+            th.addWidget(b)
+        self.lbl_time = label("00:00:00:00", "Timecode")
+        th.addWidget(self.lbl_time)
         th.addSpacing(14)
         self.btn_zout = QPushButton("−")
         self.btn_fit = QPushButton("Fit")
@@ -580,6 +750,18 @@ class MainWindow(QMainWindow):
         self.btn_zin.clicked.connect(lambda: self.timeline.set_zoom(self.timeline.zoom * 1.6))
         self.btn_zout.clicked.connect(lambda: self.timeline.set_zoom(self.timeline.zoom / 1.6))
         self.btn_fit.clicked.connect(lambda: self.timeline.set_zoom(1.0))
+
+        # player
+        self.player = TimelinePlayer(self)
+        self.player.position.connect(self._on_position)
+        self.player.frames.connect(self.preview.set_frames)
+        self.player.state.connect(self._on_play_state)
+        self.player.message.connect(self.log)
+        self.timeline.seek.connect(self.player.seek)
+        self.timeline.muteToggled.connect(self._toggle_mute)
+        self.btn_play.clicked.connect(self._play_pause)
+        self.btn_home.clicked.connect(lambda: self.player.seek(0.0))
+        self._set_transport_enabled(False)
         left.addWidget(tlc, 2)
 
         # ---------------- right column (inspector)
@@ -766,6 +948,9 @@ class MainWindow(QMainWindow):
         self.logbox.appendPlainText(s)
 
     def _busy(self, busy: bool):
+        if busy:
+            self.player.stop()
+            self._set_transport_enabled(False)
         for w in (self.btn_files, self.btn_folder, self.btn_remove, self.btn_clear,
                   self.btn_guess, self.btn_sync, self.table, self.drop):
             w.setEnabled(not busy)
@@ -876,13 +1061,17 @@ class MainWindow(QMainWindow):
 
     def _remove(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        self.player.stop()
         for r in rows:
             del self.clips[r]
         self.synced = False
+        self._load_player()
         self._refresh()
 
     def _clear(self):
+        self.player.stop()
         self.clips = []
+        self._load_player()
         self.synced = False
         self.lbl_status.setText("Ready")
         self._refresh()
@@ -903,7 +1092,8 @@ class MainWindow(QMainWindow):
 
     def _refresh(self):
         self._building = True
-        self.stack.setCurrentIndex(1 if self.clips else 0)
+        if self.stack.currentWidget() is not self.preview:
+            self.stack.setCurrentIndex(1 if self.clips else 0)
         self.table.setRowCount(len(self.clips))
         fps = pick_sequence_rate(self.clips, self._fps_choice())[1] if self.clips else 25
         for r, c in enumerate(self.clips):
@@ -974,6 +1164,7 @@ class MainWindow(QMainWindow):
 
         def done(ok, _):
             self.synced = ok and any(c.synced for c in self.clips)
+            self._load_player()
             if ok:
                 s = sum(c.synced for c in self.clips)
                 self.lbl_status.setText(f"Synced {s} of {len(self.clips)} clips. Ready to export.")
@@ -1020,11 +1211,92 @@ class MainWindow(QMainWindow):
 
         self._start(job, done, self.clips)
 
+    # ------------------------------------------------------------- playback
+    def _show_view(self, name: str):
+        for b in self.view_seg.group.buttons():
+            b.setChecked(b.text() == name)
+        for b in (self.btn_files, self.btn_folder, self.btn_guess, self.btn_remove, self.btn_clear):
+            b.setVisible(name != "Preview")
+        if name == "Preview":
+            self.stack.setCurrentWidget(self.preview)
+        else:
+            self.stack.setCurrentIndex(1 if self.clips else 0)
+
+    def _set_transport_enabled(self, on: bool):
+        for b in (self.btn_play, self.btn_home):
+            b.setEnabled(on)
+
+    def _load_player(self):
+        self.player.set_clips(self.clips)
+        cams = []
+        for c in sorted([c for c in self.clips if c.start is not None and c.has_video],
+                        key=lambda c: c.camera):
+            if c.camera not in cams:
+                cams.append(c.camera)
+        self.preview.set_cameras(cams)
+        self.timeline.muted &= {c.camera for c in self.clips}
+        self.player.set_muted(self.timeline.muted)
+        ok = any(c.start is not None for c in self.clips)
+        self._set_transport_enabled(ok)
+        self.timeline.set_playhead(0.0 if ok else None)
+        self._on_position(0.0)
+        if ok:
+            self.player.seek(0.0)
+
+    def _play_pause(self):
+        if not self.btn_play.isEnabled():
+            return
+        if not self.player.playing:
+            self._show_view("Preview")
+        self.player.toggle()
+
+    @staticmethod
+    def _transport_icon(kind: str) -> QIcon:
+        pm = QPixmap(48, 48)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        if kind == "play":
+            p.drawPolygon(QPolygonF([QPointF(17, 12), QPointF(37, 24), QPointF(17, 36)]))
+        else:
+            p.drawRoundedRect(QRectF(14, 12, 7, 24), 2, 2)
+            p.drawRoundedRect(QRectF(27, 12, 7, 24), 2, 2)
+        p.end()
+        return QIcon(pm)
+
+    def _on_play_state(self, playing: bool):
+        self.btn_play.setIcon(self._transport_icon("pause" if playing else "play"))
+
+    def _on_position(self, t: float):
+        fps = pick_sequence_rate(self.clips, self._fps_choice())[1] if self.clips else 25
+        self.lbl_time.setText(seconds_to_tc(t, fps))
+        self.timeline.set_playhead(t)
+        if self.player.playing:
+            self.timeline.ensure_visible(t)
+
+    def _toggle_mute(self, cam: str):
+        if cam in self.timeline.muted:
+            self.timeline.muted.discard(cam)
+        else:
+            self.timeline.muted.add(cam)
+        self.player.set_muted(self.timeline.muted)
+        self.timeline.update()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Space:
+            self._play_pause()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.timeline.relayout()
 
     def closeEvent(self, e):
+        self.player.stop()
         if self.worker:
             self.worker.cancelled = True
         if self.thread:

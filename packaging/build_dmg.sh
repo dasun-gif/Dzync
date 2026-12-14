@@ -34,7 +34,7 @@ pyinstaller --noconfirm --clean --windowed --name DZync \
   --add-binary "build/ffbin/ffmpeg:." \
   --add-data "assets/icon.png:assets" \
   --exclude-module tkinter --exclude-module scipy --exclude-module PIL --exclude-module matplotlib \
-  --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick \
+  --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick \
   --exclude-module PySide6.QtPdf --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtMultimedia \
   --exclude-module PySide6.QtOpenGL --exclude-module PySide6.QtOpenGLWidgets --exclude-module PySide6.QtDBus \
   app.py
@@ -43,7 +43,7 @@ APP=dist/DZync.app
 find "$APP" -type d -path "*PySide6/Qt/translations" -prune -exec rm -rf {} + || true
 for PLUG in $(find "$APP" -type d -path "*PySide6/Qt/plugins" ! -type l); do
   for d in "$PLUG"/*; do
-    case "$(basename "$d")" in platforms|styles|imageformats|iconengines) ;; *) rm -rf "$d" ;; esac
+    case "$(basename "$d")" in platforms|styles|imageformats|iconengines|multimedia) ;; *) rm -rf "$d" ;; esac
   done
   find "$PLUG/imageformats" -type f ! -name "*qsvg*" -delete 2>/dev/null || true
   find "$PLUG/platforms" -type f ! -name "*cocoa*" -delete 2>/dev/null || true
