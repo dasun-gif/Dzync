@@ -30,7 +30,7 @@ pyinstaller --noconfirm --clean --windowed --name DZync \
   --icon build/DZync.icns \
   --osx-bundle-identifier com.dasunprabhashwara.dzync \
   --add-binary "build/ffbin/ffmpeg:." --add-binary "build/ffbin/ffprobe:." \
-  --exclude-module tkinter \
+  --add-data "assets/icon.png:assets" --exclude-module tkinter \
   app.py
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/DZync.app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'DZync by Dasun Prabhashwara'" dist/DZync.app/Contents/Info.plist || true

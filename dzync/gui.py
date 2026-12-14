@@ -9,8 +9,8 @@ from typing import Callable, List
 
 from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation,
                             QRectF, QSettings, QSize, Qt, QThread, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QLinearGradient,
-                           QPainter, QPainterPath, QPen)
+from PySide6.QtGui import (QAction, QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
+                           QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup,
                                QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -140,15 +140,30 @@ class Segmented(QFrame):
             b.clicked.connect(lambda _=False, o=o: self.changed.emit(o))
 
 
-class Logo(QWidget):
-    """App mark: rounded square with a gradient and three aligned waveforms."""
+def asset_path(name: str) -> str:
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "assets", name)
 
-    def sizeHint(self):
-        return QSize(40, 40)
+
+class Logo(QWidget):
+    """App mark: the DZync icon (falls back to a drawn mark if the file is missing)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(44, 44)
+        self.pix = QPixmap(asset_path("icon.png"))
+        if not self.pix.isNull():   # drop the transparent margin of the macOS icon grid
+            s = self.pix.width()
+            m = int(s * 100 / 1024)
+            self.pix = self.pix.copy(m, m, s - 2 * m, s - 2 * m)
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        if not self.pix.isNull():
+            p.drawPixmap(self.rect(), self.pix)
+            return
         r = QRectF(1, 1, 38, 38)
         g = QLinearGradient(r.topLeft(), r.bottomRight())
         g.setColorAt(0, QColor("#0A84FF"))
@@ -896,6 +911,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
+    if os.path.exists(asset_path("icon.png")):
+        app.setWindowIcon(QIcon(asset_path("icon.png")))
     w = MainWindow()
     w.show()
     for p in sys.argv[1:]:
