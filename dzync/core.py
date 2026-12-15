@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -60,6 +62,8 @@ class _FFT:
 sfft = _FFT()
 
 ANALYSIS_SR = 8000           # analysis sample rate (Hz) -> 0.125 ms resolution
+COARSE_SR = 2000             # fast search rate: matches are found here, then refined at 8 kHz
+WORKERS = max(1, min(4, (os.cpu_count() or 2)))
 Z_MIN = 9.0                  # minimum peak z-score to accept a match
 RATIO_MIN = 1.35             # minimum peak / second-peak ratio to accept a match
 STRONG_Z = 25.0              # "obviously right" match -> place immediately
@@ -145,6 +149,7 @@ class Clip:
     drift_ref: str = ""
     corrected_path: Optional[str] = None
     corrected_duration: Optional[float] = None
+    pending_drift: Optional[float] = None   # speed factor still to be rendered at export
     replaced_by: str = ""                # recorder used to replace camera audio
     status: str = "Ready"
     wave: Optional[np.ndarray] = field(default=None, repr=False, compare=False)  # 50 Hz envelope, 0..1
@@ -168,6 +173,14 @@ class Clip:
         return self.corrected_duration or self.duration
 
     @property
+    def file_key(self) -> str:
+        try:
+            st = os.stat(self.path)
+            return f"{self.path}|{st.st_size}|{st.st_mtime}"
+        except OSError:
+            return self.path
+
+    @property
     def end(self) -> float:
         return (self.start or 0.0) + self.media_duration
 
@@ -182,6 +195,7 @@ class Clip:
         self.drift_ref = ""
         self.corrected_path = None
         self.corrected_duration = None
+        self.pending_drift = None
         self.replaced_by = ""
         self.status = "Ready"
 
@@ -400,7 +414,7 @@ def load_analysis_audio(clip: Clip, cache_dir: str) -> np.ndarray:
             return np.load(cache)
         except Exception:
             pass
-    cmd = [ffmpeg(), "-nostdin", "-v", "error", "-i", clip.path, "-map", "0:a:0",
+    cmd = [ffmpeg(), "-nostdin", "-v", "error", "-i", clip.path, "-map", "0:a:0", "-vn", "-sn", "-dn",
            "-ac", "1", "-ar", str(ANALYSIS_SR), "-af", "highpass=f=60",
            "-f", "f32le", "-acodec", "pcm_f32le", "-"]
     p = subprocess.run(cmd, capture_output=True)
@@ -506,23 +520,36 @@ def strong(m: Optional[Match]) -> bool:
     return m is not None and m.z >= STRONG_Z and m.ratio >= STRONG_RATIO
 
 
-def match_pair(a: np.ndarray, b: np.ndarray, sr: int = ANALYSIS_SR) -> Optional[Match]:
-    """Find where clip b starts inside clip a.
+_LP = None
 
-    The whole-clip correlation is tried first. On long takes, clock drift smears
-    that peak, so if it isn't convincing we also try three 60 s chunks of b and
-    accept them when at least two agree."""
+
+def to_coarse(x: np.ndarray) -> np.ndarray:
+    """8 kHz -> 2 kHz (low-pass + decimate) for the fast search."""
+    global _LP
+    if _LP is None:
+        n = np.arange(-24, 25)
+        h = np.sinc(n / 4.0) * np.hamming(len(n))
+        _LP = (h / h.sum()).astype(np.float32)
+    if len(x) < len(_LP):
+        return x[::4].copy()
+    y = np.convolve(x, _LP, mode="same")[::4]
+    return y.astype(np.float32, copy=False)
+
+
+def _coarse_match(a: np.ndarray, b: np.ndarray, sr: int) -> Optional[Match]:
+    """Whole-clip search; for long takes also three 60 s chunks (drift smears the peak)."""
+    kw = dict(fmax=950.0)
     mo = int(min(MIN_OVERLAP_S, 0.5 * min(len(a), len(b)) / sr) * sr)
-    full = gcc_phat(a, b, sr, min_overlap=mo)
+    full = gcc_phat(a, b, sr, min_overlap=mo, **kw)
     if strong(full) or min(len(a), len(b)) < 240 * sr:
         return full
-    chunk = 60 * sr
-    if len(b) < 3 * chunk:
+    chunk = 45 * sr
+    if len(b) < 4 * chunk:
         return full
     hits = []
-    for frac in (0.25, 0.5, 0.75):
+    for frac in (0.2, 0.4, 0.6, 0.8):
         off = int(frac * len(b)) - chunk // 2
-        m = gcc_phat(a, b[off: off + chunk], sr, min_overlap=chunk)
+        m = gcc_phat(a, b[off: off + chunk], sr, min_overlap=chunk, **kw)
         if accepted(m):
             hits.append(Match(lag=m.lag - off / sr, z=m.z, ratio=m.ratio, sign=m.sign))
     if len(hits) >= 2:
@@ -535,6 +562,38 @@ def match_pair(a: np.ndarray, b: np.ndarray, sr: int = ANALYSIS_SR) -> Optional[
             if full is None or not accepted(full) or m.z > full.z:
                 return m
     return full
+
+
+def refine_lag(a: np.ndarray, b: np.ndarray, lag: float, sr: int = ANALYSIS_SR,
+               win: float = 30.0, search: float = 0.02) -> float:
+    """Sharpen a coarse lag to full 8 kHz precision on a short stretch of the overlap."""
+    L = int(round(lag * sr))
+    o0, o1 = max(0, -L), min(len(b), len(a) - L)
+    W, S = int(min(win * sr, o1 - o0 - 2 * search * sr)), int(search * sr)
+    if W < 2 * sr:
+        return lag
+    s = o0 + (o1 - o0 - W) // 2
+    ra = s + L - S
+    seg_b = b[s: s + W]
+    seg_a = a[max(0, ra): ra + W + 2 * S]
+    if ra < 0 or len(seg_a) < W + 2 * S:
+        return lag
+    m = gcc_phat(seg_a, seg_b, sr, min_overlap=W)
+    if m is None or m.ratio < 1.2:
+        return lag
+    new = (ra + m.lag * sr - s) / sr
+    return new if abs(new - lag) <= 2 * search else lag
+
+
+def match_pair(a: np.ndarray, b: np.ndarray, sr: int = ANALYSIS_SR,
+               ac: Optional[np.ndarray] = None, bc: Optional[np.ndarray] = None) -> Optional[Match]:
+    """Find where clip b starts inside clip a: fast 2 kHz search, then 8 kHz refinement."""
+    ac = to_coarse(a) if ac is None else ac
+    bc = to_coarse(b) if bc is None else bc
+    m = _coarse_match(ac, bc, COARSE_SR)
+    if m is None or not accepted(m):
+        return m
+    return Match(lag=refine_lag(a, b, m.lag, sr), z=m.z, ratio=m.ratio, sign=m.sign)
 
 
 @dataclass
@@ -598,6 +657,25 @@ def measure_drift(ref: np.ndarray, x: np.ndarray, lag: float,
                     points=int(keep.sum()), span=span)
 
 
+def drift_actual_factor(clip: Clip, beta: float) -> float:
+    """The exact speed factor render_drift_corrected will produce (rate is rounded)."""
+    hi = (clip.sample_rate or 48000) * 8
+    return hi / int(round(hi / beta))
+
+
+def render_pending_drift(clips: List[Clip], out_dir: str,
+                         progress: Optional[Callable[[int, int, str], None]] = None,
+                         log: Callable[[str], None] = print) -> None:
+    """Write the drift-corrected recorder files that syncing planned (done at export)."""
+    todo = [c for c in clips if c.pending_drift and not c.corrected_path]
+    for n, c in enumerate(todo):
+        if progress:
+            progress(n, len(todo), f"Correcting drift: {c.name}")
+        out, _ = render_drift_corrected(c, c.pending_drift, out_dir)
+        c.corrected_path = out
+        log(f"Corrected drift on {c.name} → {os.path.basename(out)}")
+
+
 def render_drift_corrected(clip: Clip, beta: float, out_dir: str) -> Tuple[str, float]:
     """Re-time an audio file by factor `beta` (no pitch concerns at ppm scale).
 
@@ -647,71 +725,109 @@ class SyncEngine:
             c.reset_sync()
         work_dir = work_dir or os.path.join(self.cache_dir, "work")
 
-        # 1) analysis audio
+        # 1) analysis audio — several files at once
         audio: Dict[int, np.ndarray] = {}
+        coarse: Dict[int, np.ndarray] = {}
+        todo = []
         for i, c in enumerate(clips):
-            self._check()
-            self.progress(i, len(clips), f"Reading audio: {c.name}")
             if not c.has_audio:
                 c.status = "No audio – can't sync"
-                continue
-            try:
-                x = load_analysis_audio(c, self.cache_dir)
-            except Exception as e:  # keep going with the other clips
-                c.status = "Audio error"
-                self.log(str(e))
-                continue
-            if len(x) < ANALYSIS_SR * 2:
-                c.status = "Too short to sync"
-                continue
-            audio[i] = x
-            c.wave = waveform_envelope(x)
+            else:
+                todo.append(i)
+
+        def load(i):
+            if self.cancel():
+                return i, None, None
+            x = load_analysis_audio(clips[i], self.cache_dir)
+            return i, x, (to_coarse(x) if len(x) >= ANALYSIS_SR * 2 else None)
+
+        done = 0
+        with ThreadPoolExecutor(WORKERS) as ex:
+            futs = [ex.submit(load, i) for i in todo]
+            for fut in as_completed(futs):
+                done += 1
+                try:
+                    i, x, xc = fut.result()
+                except Exception as e:  # keep going with the other clips
+                    self.log(str(e))
+                    continue
+                c = clips[i]
+                self.progress(done, len(todo), f"Reading audio: {c.name}")
+                if x is None:
+                    continue
+                if xc is None:
+                    c.status = "Too short to sync"
+                    continue
+                audio[i], coarse[i] = x, xc
+                c.wave = waveform_envelope(x)
+        self._check()
+        for i in todo:
+            if i not in audio and clips[i].status == "Ready":
+                clips[i].status = "Audio error"
         self.log(f"Analysed audio for {len(audio)} of {len(clips)} clips.")
 
-        # 2) greedy placement into islands
+        # 2) greedy placement into islands (pair results are cached on disk)
+        pair_cache = self._load_pair_cache()
         unplaced = set(audio)
         cache: Dict[Tuple[int, int], Optional[Match]] = {}
         islands: List[Dict[int, float]] = []
         parents: Dict[int, Optional[int]] = {}
         done_pairs = 0
-        while unplaced:
-            anchor = max(unplaced, key=lambda k: len(audio[k]))
-            island = {anchor: 0.0}
-            parents[anchor] = None
-            unplaced.discard(anchor)
+        lock = threading.Lock()
+
+        def compute(pair):
+            i, j = pair
+            key = hashlib.sha1(f"v2|{clips[i].file_key}|{clips[j].file_key}".encode()).hexdigest()
+            with lock:
+                hit = pair_cache.get(key, "miss")
+            if hit != "miss":
+                return pair, (Match(*hit) if hit else None), False
+            if self.cancel():
+                return pair, None, False
+            m = match_pair(audio[i], audio[j], ac=coarse[i], bc=coarse[j])
+            with lock:
+                pair_cache[key] = [m.lag, m.z, m.ratio, m.sign] if m else None
+            return pair, m, True
+
+        with ThreadPoolExecutor(WORKERS) as ex:
             while unplaced:
-                best = None
-                for j in sorted(unplaced, key=lambda k: -len(audio[k])):
-                    for i in island:
-                        if clips[i].camera == clips[j].camera:
-                            continue
-                        key = (i, j)
-                        if key not in cache:
+                anchor = max(unplaced, key=lambda k: len(audio[k]))
+                island = {anchor: 0.0}
+                parents[anchor] = None
+                unplaced.discard(anchor)
+                while unplaced:
+                    best = None
+                    for j in sorted(unplaced, key=lambda k: -len(audio[k])):
+                        pairs = [(i, j) for i in island if clips[i].camera != clips[j].camera
+                                 and (i, j) not in cache]
+                        if pairs:
                             self._check()
-                            done_pairs += 1
                             self.progress(len(audio) - len(unplaced), len(audio),
-                                          f"Comparing {clips[i].name} ↔ {clips[j].name}")
-                            cache[key] = match_pair(audio[i], audio[j])
-                        m = cache[key]
-                        if accepted(m) and (best is None or m.z > best[2].z):
-                            best = (i, j, m)
-                        if strong(m):
+                                          f"Matching {clips[j].name}")
+                            for pair, m, fresh in ex.map(compute, pairs):
+                                cache[pair] = m
+                                done_pairs += fresh
+                            self._check()
+                        for i in island:
+                            m = cache.get((i, j))
+                            if accepted(m) and (best is None or m.z > best[2].z):
+                                best = (i, j, m)
+                        if best and strong(best[2]):
                             break
-                    if best and strong(best[2]):
+                    if best is None:
                         break
-                if best is None:
-                    break
-                i, j, m = best
-                island[j] = island[i] + m.lag
-                parents[j] = i
-                clips[j].partner = clips[i].name
-                clips[j].confidence = m.z
-                clips[j].ratio = m.ratio
-                unplaced.discard(j)
-                self.log(f"Synced {clips[j].name} → {clips[i].name} "
-                         f"({m.lag:+.3f}s, score {m.z:.0f})")
-            islands.append(island)
-        self.log(f"Ran {done_pairs} comparisons.")
+                    i, j, m = best
+                    island[j] = island[i] + m.lag
+                    parents[j] = i
+                    clips[j].partner = clips[i].name
+                    clips[j].confidence = m.z
+                    clips[j].ratio = m.ratio
+                    unplaced.discard(j)
+                    self.log(f"Synced {clips[j].name} → {clips[i].name} "
+                             f"({m.lag:+.3f}s, score {m.z:.0f})")
+                islands.append(island)
+        self._save_pair_cache(pair_cache)
+        self.log(f"Ran {done_pairs} new comparisons ({len(cache) - done_pairs} reused).")
 
         # 3) drift
         for island in islands:
@@ -773,7 +889,7 @@ class SyncEngine:
             self._check()
             cj = clips[j]
             cands = [(clips[i].has_video, overlap(i, j), i) for i in island
-                     if i != j and clips[i].camera != cj.camera and not clips[i].corrected_path
+                     if i != j and clips[i].camera != cj.camera and not clips[i].pending_drift
                      and overlap(i, j) >= DRIFT_MIN_SPAN_S]
             if not cands:
                 continue
@@ -790,9 +906,8 @@ class SyncEngine:
             if not (drift_correct and not cj.has_video and clips[ref].has_video
                     and total_ms >= DRIFT_MIN_MS and fit.resid_ms < 3.0):
                 continue
-            self.progress(0, 0, f"Correcting drift: {cj.name}")
-            out, actual = render_drift_corrected(cj, fit.beta, work_dir)
-            cj.corrected_path = out
+            actual = drift_actual_factor(cj, fit.beta)
+            cj.pending_drift = fit.beta
             cj.corrected_duration = cj.duration * actual
             old = island[j]
             new = island[ref] + fit.alpha
@@ -809,7 +924,28 @@ class SyncEngine:
                     if d in island and d not in protected:
                         island[d] += delta
             island[j] = new
-            self.log(f"Corrected drift on {cj.name} → {os.path.basename(out)}")
+            self.log(f"Drift on {cj.name} will be corrected when you export.")
+
+    def _pair_cache_path(self) -> str:
+        return os.path.join(self.cache_dir, "pairs_v2.json")
+
+    def _load_pair_cache(self) -> dict:
+        try:
+            with open(self._pair_cache_path()) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_pair_cache(self, data: dict) -> None:
+        try:
+            if len(data) > 20000:          # keep the file small
+                data = dict(list(data.items())[-20000:])
+            tmp = self._pair_cache_path() + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, self._pair_cache_path())
+        except Exception:
+            pass
 
     @staticmethod
     def _subtree(root, parents):

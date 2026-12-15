@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
 from . import theme
 from .player import TimelinePlayer
 from . import __version__, updater
+from .core import render_pending_drift
 from .core import Cancelled, Clip, SyncEngine, collect_media, guess_cameras, probe
 from .export import (STANDARD_RATES, export_csv, export_premiere_xml, pick_sequence_rate,
                      render_replaced_audio, seconds_to_tc)
@@ -1214,6 +1215,8 @@ class MainWindow(QMainWindow):
 
         def job(w, clips):
             os.makedirs(out, exist_ok=True)
+            render_pending_drift(clips, os.path.join(out, "Drift Corrected Audio"),
+                                 progress=lambda i, n, s: w.progress.emit(i, n, s), log=w.log.emit)
             xml = export_premiere_xml(clips, os.path.join(out, f"{safe}.xml"), name, rate, replace)
             rep = export_csv(clips, os.path.join(out, f"{safe} - offsets.csv"), rate)
             w.log.emit(f"Saved {xml}")

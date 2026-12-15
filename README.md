@@ -57,6 +57,13 @@ Use the **System / Light / Dark** switch at the top right. **System** follows yo
 .venv/bin/python cli.py "Cam A" "Cam B" "Audio" -o ~/Desktop/Synced --render
 ```
 
+## Speed
+
+- Audio is read from several files at once, and matches are found on a light 2 kHz version of the audio, then refined to full precision.
+- Comparison results are remembered, so syncing the same clips again (for example after renaming a camera) takes about a second.
+- Drift-corrected recorder files are written when you export, not while syncing.
+- Most of the remaining time is reading audio out of large video files. Footage on a fast internal or SSD drive syncs much faster than footage on a slow external hard drive or a network share.
+
 ## Tips and limits
 
 - Every camera needs some usable scratch audio. Clips with no audio track can't be synced.

@@ -8,7 +8,7 @@ import argparse
 import os
 import sys
 
-from dzync.core import SyncEngine, collect_media, guess_cameras, probe
+from dzync.core import render_pending_drift, SyncEngine, collect_media, guess_cameras, probe
 from dzync.export import (STANDARD_RATES, export_csv, export_premiere_xml,
                              render_replaced_audio)
 
@@ -42,6 +42,7 @@ def main():
     eng = SyncEngine(clips, progress=lambda i, n, s: None)
     eng.run(drift_correct=not args.no_drift, replace_audio=replace,
             work_dir=os.path.join(args.output, "Drift Corrected Audio"))
+    render_pending_drift(clips, os.path.join(args.output, "Drift Corrected Audio"))
     xml = export_premiere_xml(clips, os.path.join(args.output, f"{args.name}.xml"),
                               args.name, args.fps, replace)
     rep = export_csv(clips, os.path.join(args.output, f"{args.name} - offsets.csv"), args.fps)
