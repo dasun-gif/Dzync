@@ -116,6 +116,13 @@ QLabel#Timecode {{ font-family: "SF Mono", Menlo, monospace; font-size: 13px; fo
 QPushButton#UpdatePill {{ background: {t['green']}; color: white; border-radius: 12px; padding: 4px 12px;
                           font-size: 12px; font-weight: 600; }}
 QPushButton#UpdatePill:hover {{ background: {t['greenBar']}; }}
+QPushButton#AutoEdit {{ background: {t['ghost']}; color: {t['accent']}; border-radius: 8px; padding: 4px 12px;
+                        font-weight: 600; }}
+QPushButton#AutoEdit:hover {{ background: {t['ghostHover']}; }}
+QPushButton#AutoEdit:disabled {{ color: {t['tertiary']}; }}
+QDialog#Root {{ background: {t['window']}; }}
+QDoubleSpinBox {{ background: {t['field']}; border: 1px solid {t['fieldBorder']}; border-radius: 8px;
+                  padding: 5px 8px; }}
 QPushButton#Zoom {{ padding: 2px 10px; border-radius: 6px; font-size: 13px; min-width: 18px; }}
 QScrollArea#TimelineScroll, QScrollArea#TimelineScroll > QWidget > QWidget {{ background: transparent; }}
 QFrame#Segmented {{ background: {t['ghost']}; border-radius: 9px; }}

@@ -65,7 +65,11 @@ def _lanes(clips: List[Clip]) -> List[List[Clip]]:
 
 
 def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synced Multicam",
-                        rate_choice: str = "Auto", replace_audio: bool = True) -> str:
+                        rate_choice: str = "Auto", replace_audio: bool = True,
+                        cuts: Optional[list] = None) -> str:
+    """cuts: optional Auto Edit result (objects with .start, .end, .camera). Each camera's
+    clips are then split at the cuts and only the live angle is enabled, so every
+    camera stays on its own track and any cut can be changed by enabling another angle."""
     label, fps, tb, ntsc = pick_sequence_rate(clips, rate_choice)
     rate = _rate_xml(tb, ntsc)
 
@@ -138,6 +142,8 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
             positions[cid] = ("audio", t, n)
 
     def links(c: Clip) -> str:
+        if cuts:
+            return ""          # split clips: links would point at the wrong pieces
         out = []
         for (cid_c, kind, ch), cid in clip_ids.items():
             if cid_c != id(c):
@@ -194,9 +200,35 @@ def export_premiere_xml(clips: List[Clip], out_path: str, seq_name: str = "Synce
     for c in clips:
         if c.start is not None and c.media_path not in file_ids:
             file_ids[c.media_path] = f"file-{len(file_ids) + 1}"
+    def pieces(c: Clip) -> str:
+        """Split a camera clip at the cut points; enable only the parts where it's live."""
+        cs, ce = fr(c.start), fr(c.start) + max(1, fr(c.media_duration))
+        bounds = sorted({fr(k.start) for k in cuts} | {fr(k.end) for k in cuts})
+        pts = [cs] + [b for b in bounds if cs < b < ce] + [ce]
+        runs = []
+        for a, b in zip(pts, pts[1:]):
+            mid = (a + b) / 2 / fps
+            live = any(k.start <= mid < k.end and k.camera == c.camera for k in cuts)
+            if runs and runs[-1][2] == live:
+                runs[-1][1] = b
+            else:
+                runs.append([a, b, live])
+        out = []
+        name = escape(os.path.basename(c.media_path))
+        for a, b, live in runs:
+            counter[0] += 1
+            out.append(f'<clipitem id="clipitem-{counter[0]}"><masterclipid>master-{escape(file_ids[c.media_path])}'
+                       f"</masterclipid><name>{name}</name><enabled>{'TRUE' if live else 'FALSE'}</enabled>"
+                       f"<duration>{ce - cs}</duration>{rate}<start>{a}</start><end>{b}</end>"
+                       f"<in>{a - cs}</in><out>{b - cs}</out>{file_xml(c)}</clipitem>")
+        return "".join(out)
+
     vxml = []
     for t, lane in enumerate(video_tracks, 1):
-        items = "".join(clipitem(c, clip_ids[(id(c), "v", 0)], "v", 0, True) for c in lane)
+        if cuts:
+            items = "".join(pieces(c) for c in lane)
+        else:
+            items = "".join(clipitem(c, clip_ids[(id(c), "v", 0)], "v", 0, True) for c in lane)
         vxml.append(f"<track>{items}<enabled>TRUE</enabled><locked>FALSE</locked></track>")
     axml = []
     for t, (lane, mode, ch) in enumerate(audio_tracks, 1):

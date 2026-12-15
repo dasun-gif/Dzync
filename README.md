@@ -40,6 +40,17 @@ Optional: run `./build_mac_app.sh` in Terminal to build a real `DZync.app` that 
 | `Drift Corrected Audio/` | Speed-corrected copies of recorder files that drifted (originals aren't touched) |
 | `Clips With Recorder Audio/` | Optional: camera video (not re-encoded) with the recorder audio embedded, as .mov |
 
+## Auto Multicam Edit
+
+DZync can cut your multicam automatically, based on who is talking. It works best when each speaker has their own mic (lavs or podcast mics, as separate recorder files or separate channels of one recorder).
+
+1. Sync your clips, then click **✂ Auto Edit** next to "Timeline".
+2. Turn on each speaker's mic and choose the camera that shows them. Pick a **Wide shot** camera, which is used when two or more people talk at once, and set the **Shortest shot** (2 s by default).
+3. Click **Create Edit**. The cuts appear in the **Edit** row on the timeline. Press ▶ to watch: the live camera has a red LIVE frame in Preview.
+4. **Export to Premiere** now also writes `… - Auto Edit.xml`. Every camera stays on its own track, split at each cut, with only the live angle switched on. To change a cut in Premiere, switch a different angle's clip on.
+
+How it decides: each mic is measured 10 times a second against its own quiet level, so a voice leaking into someone else's mic isn't mistaken for them speaking. Short sounds like "mm-hm" and coughs are ignored, silence holds the current shot, and each cut lands a moment before the new person speaks.
+
 ## Appearance
 
 Use the **System / Light / Dark** switch at the top right. **System** follows your Mac's appearance and changes when it does. DZync remembers your choice.

@@ -16,12 +16,13 @@ from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplica
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QButtonGroup,
                                QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QDialog, QDoubleSpinBox, QGridLayout,
                                QSizePolicy, QStackedWidget, QStyledItemDelegate, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import theme
 from .player import TimelinePlayer
+from . import autoedit
 from . import __version__, updater
 from .core import render_pending_drift
 from .core import Cancelled, Clip, SyncEngine, collect_media, guess_cameras, probe
@@ -264,6 +265,14 @@ class StatusDelegate(QStyledItemDelegate):
         option.text = ""
 
 
+
+CAM_COLORS = ["#0A84FF", "#FF9F0A", "#BF5AF2", "#30D158", "#FF375F", "#64D2FF", "#FFD60A", "#AC8E68"]
+
+
+def cam_color(cams: List[str], cam: str) -> QColor:
+    return QColor(CAM_COLORS[cams.index(cam) % len(CAM_COLORS)] if cam in cams else "#8A8F98")
+
+
 class TimelineView(QWidget):
     """One lane per camera / recorder; each clip drawn with its real audio waveform.
 
@@ -280,10 +289,22 @@ class TimelineView(QWidget):
         self.zoom = 1.0
         self.scroll = None          # set by the window (QScrollArea)
         self.playhead = None        # seconds, or None before syncing
+        self.cuts = []              # Auto Edit result
+        self.video_cams: List[str] = []
         self.muted = set()
         self._scrubbing = False
         self.setMinimumHeight(150)
         self.setCursor(Qt.IBeamCursor)
+
+    EDIT_H = 34
+
+    def _top(self) -> int:
+        return self.TOP + (self.EDIT_H if self.cuts else 0)
+
+    def set_cuts(self, cuts, video_cams):
+        self.cuts = cuts or []
+        self.video_cams = video_cams
+        self.relayout()
 
     def _cams(self):
         cams = []
@@ -298,9 +319,9 @@ class TimelineView(QWidget):
         x, y = e.position().x(), e.position().y()
         view = self.visibleRegion().boundingRect()
         if x < view.left() + self.LABEL_W:
-            row = int((y - self.TOP) // self.ROW_H)
+            row = int((y - self._top()) // self.ROW_H)
             cams = self._cams()
-            if 0 <= row < len(cams) and y >= self.TOP:
+            if 0 <= row < len(cams) and y >= self._top():
                 self.muteToggled.emit(cams[row])
             return
         self._scrubbing = True
@@ -343,7 +364,7 @@ class TimelineView(QWidget):
 
     def relayout(self):
         rows = len({c.camera for c in self._placed()})
-        self.setMinimumHeight(max(150, self.TOP + rows * self.ROW_H + 8))
+        self.setMinimumHeight(max(150, self._top() + rows * self.ROW_H + 8))
         self.setMinimumWidth(int(self._view_w() * self.zoom))
         self.update()
 
@@ -390,7 +411,7 @@ class TimelineView(QWidget):
                        "Your synced timeline will appear here")
             return
         cams = self._cams()
-        L, top, rh = self.LABEL_W, self.TOP, self.ROW_H
+        L, top, rh = self.LABEL_W, self._top(), self.ROW_H
         end = self._end()
         sx = self._sx()
         view = self.visibleRegion().boundingRect()
@@ -451,21 +472,49 @@ class TimelineView(QWidget):
                     p.drawRoundedRect(tag, 4, 4)
                     p.setPen(QColor(255, 255, 255, 245))
                     p.drawText(tag, Qt.AlignCenter, name)
+        # auto edit row
+        if self.cuts:
+            ey = self.TOP + 2
+            f.setPixelSize(10)
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            for k in self.cuts:
+                x0, x1 = L + k.start * sx, L + k.end * sx
+                if x1 < view.left() or x0 > view.right():
+                    continue
+                r = QRectF(x0 + 0.5, ey, max(1.0, x1 - x0 - 1), self.EDIT_H - 10)
+                col = cam_color(self.video_cams, k.camera)
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawRoundedRect(r, 4, 4)
+                if r.width() > 34:
+                    p.setPen(QColor(255, 255, 255, 240))
+                    p.drawText(r.adjusted(5, 0, -3, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                               p.fontMetrics().elidedText(k.camera, Qt.ElideRight, int(r.width()) - 8))
         # playhead
         if self.playhead is not None:
             px = L + self.playhead * sx
             acc = theme.c("accent")
             p.setPen(QPen(acc, 2))
-            p.drawLine(QPointF(px, top - 8), QPointF(px, top + len(cams) * rh))
+            ptop = self.TOP
+            p.drawLine(QPointF(px, ptop - 8), QPointF(px, top + len(cams) * rh))
             p.setPen(Qt.NoPen)
             p.setBrush(acc)
-            p.drawPolygon(QPolygonF([QPointF(px - 6, top - 14), QPointF(px + 6, top - 14),
-                                     QPointF(px, top - 6)]))
+            p.drawPolygon(QPolygonF([QPointF(px - 6, ptop - 14), QPointF(px + 6, ptop - 14),
+                                     QPointF(px, ptop - 6)]))
         # sticky lane labels on the left edge of the visible area
         lx = view.left()
         p.setPen(Qt.NoPen)
         p.setBrush(theme.c("card"))
         p.drawRect(QRectF(lx, top - 2, L - 6, len(cams) * rh + 4))
+        if self.cuts:
+            p.drawRect(QRectF(lx, self.TOP - 2, L - 6, self.EDIT_H))
+            f.setPixelSize(12)
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            p.setPen(theme.c("accent"))
+            p.drawText(QRectF(lx + 8, self.TOP, L - 14, self.EDIT_H - 8), Qt.AlignVCenter | Qt.AlignLeft,
+                       "✂  Edit")
         f.setPixelSize(12)
         f.setWeight(QFont.Medium)
         p.setFont(f)
@@ -535,6 +584,11 @@ class PreviewView(QWidget):
         self.frames = {c: (None, "") for c in cams}
         self.update()
 
+    def set_live(self, cam):
+        if cam != getattr(self, "live", None):
+            self.live = cam
+            self.update()
+
     def set_frames(self, frames: dict):
         for cam, v in frames.items():
             if cam not in self.frames or v[0] is not None or not v[1]:
@@ -591,6 +645,129 @@ class PreviewView(QWidget):
             p.drawRoundedRect(pill, 6, 6)
             p.setPen(QColor(255, 255, 255, 235))
             p.drawText(pill, Qt.AlignCenter, text)
+            if getattr(self, "live", None) == cam:
+                p.setPen(QPen(QColor("#FF453A"), 3))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(tile.adjusted(1.5, 1.5, -1.5, -1.5), 9, 9)
+                badge = QRectF(tile.right() - 52, tile.top() + 8, 44, 18)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#FF453A"))
+                p.drawRoundedRect(badge, 5, 5)
+                p.setPen(QColor("#FFFFFF"))
+                p.drawText(badge, Qt.AlignCenter, "LIVE")
+
+
+class AutoEditDialog(QDialog):
+    """Pick each speaker's mic and the camera that shows them, plus a wide shot."""
+
+    def __init__(self, parent, sources, cams, settings, has_edit=False):
+        super().__init__(parent)
+        self.setWindowTitle("Auto Multicam Edit")
+        self.setObjectName("Root")
+        self.setMinimumWidth(560)
+        self.removed = False
+        self.sources, self.cams, self.settings = sources, cams, settings
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(10)
+        lay.addWidget(label("Auto Multicam Edit", "CardTitle"))
+        cap = label("DZync cuts to whoever is talking. Turn on each speaker's mic and choose the camera "
+                    "that shows them. Mics can be recorder tracks or channels.", "Caption")
+        cap.setWordWrap(True)
+        lay.addWidget(cap)
+
+        card_ = QFrame()
+        card_.setObjectName("Card")
+        grid = QGridLayout(card_)
+        grid.setContentsMargins(16, 12, 16, 12)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+        grid.addWidget(label("Use", "Caption"), 0, 0)
+        grid.addWidget(label("Speaker mic", "Caption"), 0, 1)
+        grid.addWidget(label("Camera on this speaker", "Caption"), 0, 2)
+        has_rec = any(s.is_recorder for s in sources)
+        wide_guess = next((c for c in cams if "wide" in c.lower()), None)
+        close_cams = [c for c in cams if c != wide_guess]
+        saved = settings.value("autoedit/map", {}) or {}
+        self.rows = []
+        n_on = 0
+        for r, src in enumerate(sources, 1):
+            on = src.is_recorder if has_rec else True
+            tg = Toggle(on)
+            combo = QComboBox()
+            combo.addItems(["—"] + cams)
+            guess = saved.get(src.label) if isinstance(saved, dict) else None
+            if guess not in cams:
+                guess = close_cams[n_on % len(close_cams)] if (on and close_cams) else None
+            if guess:
+                combo.setCurrentText(guess)
+            n_on += on
+            name = label(src.label + ("" if src.is_recorder else "  (camera audio)"), "RowTitle")
+            grid.addWidget(tg, r, 0)
+            grid.addWidget(name, r, 1)
+            grid.addWidget(combo, r, 2)
+            self.rows.append((src, tg, combo))
+        lay.addWidget(card_)
+
+        opts = QFrame()
+        opts.setObjectName("Card")
+        og = QGridLayout(opts)
+        og.setContentsMargins(16, 12, 16, 12)
+        og.setHorizontalSpacing(14)
+        og.addWidget(label("Wide shot", "RowTitle"), 0, 0)
+        self.cmb_wide = QComboBox()
+        self.cmb_wide.addItems(["None"] + cams)
+        saved_wide = settings.value("autoedit/wide", "")
+        self.cmb_wide.setCurrentText(saved_wide if saved_wide in cams else (wide_guess or "None"))
+        og.addWidget(self.cmb_wide, 0, 1)
+        og.addWidget(label("Used when two or more people talk at once", "Caption"), 0, 2)
+        og.addWidget(label("Shortest shot", "RowTitle"), 1, 0)
+        self.spin_min = QDoubleSpinBox()
+        self.spin_min.setRange(0.5, 10.0)
+        self.spin_min.setSingleStep(0.5)
+        self.spin_min.setSuffix(" s")
+        self.spin_min.setValue(float(settings.value("autoedit/min", 2.0)))
+        og.addWidget(self.spin_min, 1, 1)
+        og.addWidget(label("No cut stays on screen shorter than this", "Caption"), 1, 2)
+        lay.addWidget(opts)
+
+        btns = QHBoxLayout()
+        if has_edit:
+            rm = QPushButton("Remove Edit")
+            rm.setObjectName("Link")
+            rm.clicked.connect(self._remove)
+            btns.addWidget(rm)
+        btns.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Create Edit")
+        ok.setObjectName("Primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+    def _remove(self):
+        self.removed = True
+        self.reject()
+
+    def result_values(self):
+        mapping = {src.label: combo.currentText() for src, tg, combo in self.rows
+                   if tg.isChecked() and combo.currentText() in self.cams}
+        wide = self.cmb_wide.currentText() if self.cmb_wide.currentText() in self.cams else None
+        return mapping, wide, float(self.spin_min.value())
+
+    def _accept(self):
+        mapping, wide, mn = self.result_values()
+        if not mapping:
+            QMessageBox.information(self, "Auto Multicam Edit",
+                                    "Turn on at least one speaker mic and choose its camera.")
+            return
+        self.settings.setValue("autoedit/map", {src.label: combo.currentText() for src, tg, combo in self.rows})
+        self.settings.setValue("autoedit/wide", wide or "")
+        self.settings.setValue("autoedit/min", mn)
+        self.accept()
 
 
 # =========================================================================== window
@@ -734,6 +911,13 @@ class MainWindow(QMainWindow):
         self.lbl_time = label("00:00:00:00", "Timecode")
         th.addWidget(self.lbl_time)
         th.addSpacing(14)
+        self.btn_auto = QPushButton("✂  Auto Edit")
+        self.btn_auto.setObjectName("AutoEdit")
+        self.btn_auto.setCursor(Qt.PointingHandCursor)
+        self.btn_auto.setToolTip("Cut between cameras automatically based on who is talking")
+        self.btn_auto.setEnabled(False)
+        th.addWidget(self.btn_auto)
+        th.addSpacing(10)
         self.btn_zout = QPushButton("−")
         self.btn_fit = QPushButton("Fit")
         self.btn_zin = QPushButton("+")
@@ -775,6 +959,8 @@ class MainWindow(QMainWindow):
         self.timeline.seek.connect(self.player.seek)
         self.timeline.muteToggled.connect(self._toggle_mute)
         self.btn_play.clicked.connect(self._play_pause)
+        self.btn_auto.clicked.connect(self._auto_edit_dialog)
+        self.auto_edit = None
         self.btn_home.clicked.connect(lambda: self.player.seek(0.0))
         self._set_transport_enabled(False)
         left.addWidget(tlc, 2)
@@ -973,6 +1159,8 @@ class MainWindow(QMainWindow):
         if busy:
             self.player.stop()
             self._set_transport_enabled(False)
+        else:
+            self._set_transport_enabled(any(c.start is not None for c in self.clips))
         for w in (self.btn_files, self.btn_folder, self.btn_remove, self.btn_clear,
                   self.btn_guess, self.btn_sync, self.table, self.drop):
             w.setEnabled(not busy)
@@ -1212,12 +1400,17 @@ class MainWindow(QMainWindow):
         rate = self._fps_choice()
         replace = self.tg_replace.isChecked()
         render = self.tg_render.isChecked() and replace
+        auto = self.auto_edit
 
         def job(w, clips):
             os.makedirs(out, exist_ok=True)
             render_pending_drift(clips, os.path.join(out, "Drift Corrected Audio"),
                                  progress=lambda i, n, s: w.progress.emit(i, n, s), log=w.log.emit)
             xml = export_premiere_xml(clips, os.path.join(out, f"{safe}.xml"), name, rate, replace)
+            if auto:
+                ax = export_premiere_xml(clips, os.path.join(out, f"{safe} - Auto Edit.xml"),
+                                         f"{name} - Auto Edit", rate, replace, cuts=auto.cuts)
+                w.log.emit(f"Saved {ax}")
             rep = export_csv(clips, os.path.join(out, f"{safe} - offsets.csv"), rate)
             w.log.emit(f"Saved {xml}")
             w.log.emit(f"Saved {rep}")
@@ -1233,7 +1426,9 @@ class MainWindow(QMainWindow):
                 box = QMessageBox(self)
                 box.setWindowTitle(APP_NAME)
                 box.setText("Export finished")
-                box.setInformativeText("In Premiere Pro, choose File → Import… and pick the .xml file.")
+                box.setInformativeText("In Premiere Pro, choose File → Import… and pick the .xml file."
+                                       + ("\n\nThe “Auto Edit” .xml has the cuts: every camera stays on its own "
+                                          "track and only the live angle is switched on." if auto else ""))
                 show = box.addButton("Show in Finder", QMessageBox.AcceptRole)
                 box.addButton(QMessageBox.Ok)
                 box.exec()
@@ -1331,6 +1526,44 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText("Downloading update…")
         self._start(job, done)
 
+    # ------------------------------------------------------------- auto edit
+    def _set_auto_edit(self, res):
+        self.auto_edit = res
+        cams = autoedit.video_cameras(self.clips)
+        self.timeline.set_cuts(res.cuts if res else [], cams)
+        self.btn_auto.setText(f"✂  Auto Edit · {res.cut_count} cuts" if res else "✂  Auto Edit")
+        self.preview.set_live(None)
+
+    def _auto_edit_dialog(self):
+        cams = autoedit.video_cameras(self.clips)
+        sources = autoedit.find_mic_sources(self.clips)
+        if not cams or not sources:
+            QMessageBox.information(self, APP_NAME, "Sync your clips first. Auto Edit needs synced cameras "
+                                    "and at least one mic.")
+            return
+        dlg = AutoEditDialog(self, sources, cams, self.settings, has_edit=self.auto_edit is not None)
+        r = dlg.exec()
+        if dlg.removed:
+            self._set_auto_edit(None)
+            self.log("Auto edit removed.")
+            return
+        if r != QDialog.Accepted:
+            return
+        mapping, wide, min_shot = dlg.result_values()
+
+        def job(w):
+            return autoedit.build_edit(self.clips, mapping, wide, min_shot,
+                                       progress=lambda i, n, t: w.progress.emit(i, n, t))
+
+        def done(ok, res):
+            if ok and res:
+                self._set_auto_edit(res)
+                self.log(f"Auto edit: {res.cut_count} cuts across {len({k.camera for k in res.cuts})} cameras.")
+                self.lbl_status.setText(f"Auto edit ready: {res.cut_count} cuts. Press ▶ to watch it.")
+
+        self.lbl_status.setText("Creating auto edit…")
+        self._start(job, done)
+
     # ------------------------------------------------------------- playback
     def _show_view(self, name: str):
         for b in self.view_seg.group.buttons():
@@ -1347,6 +1580,8 @@ class MainWindow(QMainWindow):
             b.setEnabled(on)
 
     def _load_player(self):
+        self._set_auto_edit(None)
+        self.btn_auto.setEnabled(any(c.synced and c.has_video for c in self.clips))
         self.player.set_clips(self.clips)
         cams = []
         for c in sorted([c for c in self.clips if c.start is not None and c.has_video],
@@ -1393,6 +1628,7 @@ class MainWindow(QMainWindow):
         fps = pick_sequence_rate(self.clips, self._fps_choice())[1] if self.clips else 25
         self.lbl_time.setText(seconds_to_tc(t, fps))
         self.timeline.set_playhead(t)
+        self.preview.set_live(autoedit.camera_at(self.auto_edit.cuts, t) if self.auto_edit else None)
         if self.player.playing:
             self.timeline.ensure_visible(t)
 
